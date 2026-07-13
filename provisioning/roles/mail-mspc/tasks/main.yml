@@ -1,0 +1,226 @@
+---
+# mail-mspc  ->  mail.mspc.lab (192.168.10.10)
+# Michael Scott Paper Company's outbound mailer. Instead of Postfix we run a
+# small, fully-controllable Python SMTP client on a 1-minute systemd timer so we
+# can demonstrate every policy branch precisely:
+#   * routine mail  -> carries STRIP-FLAG (only visible if transport is stripped)
+#   * confidential  -> fetch Dwight's published key, sign+encrypt DECRYPT_FLAG to it
+#
+# MSPC lives on mspc-net (192.168.10.0/24) and Dunder Mifflin's services live on
+# server-net (192.168.20.0/24). The ONLY route between the two subnets is through
+# trainee-pc, which is dual-homed and NATs/forwards traffic onward. That is how the
+# attacker's in-path position is genuinely real in this scenario, not simulated:
+#   * MSPC's default gateway is set to trainee-pc (192.168.10.5), below.
+#   * Every hostname - mail.dundermifflin.lab, keys.dundermifflin.lab,
+#     mta-sts.dundermifflin.lab - resolves via real DNS to the real mail-dm
+#     (192.168.20.20). There is no /etc/hosts trick; the routing IS the intercept.
+#   * SMTP and the HTTP key fetch genuinely transit trainee-pc's transparent
+#     proxies (strippable / swappable there).
+#   * The MTA-STS policy fetch is HTTPS, authenticated by a CA cert trainee-pc
+#     cannot forge even though it forwards the bytes - Phase-3 posture is read
+#     from DNS same as before:
+#       * _mta-sts.dundermifflin.lab   TXT present -> enforce TLS (refuse plaintext)
+#       * _dwightpin.dundermifflin.lab TXT present -> reject keys not matching pin
+
+# ── Release dpkg lock ─────────────────────────────────────────────────────────
+- name: Disable unattended-upgrades service
+  systemd:
+    name: unattended-upgrades
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+
+- name: Kill any running apt/dpkg processes and clear locks
+  shell: |
+    systemctl stop unattended-upgrades || true
+    killall unattended-upgrades apt apt-get || true
+    rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock
+    dpkg --configure -a
+  ignore_errors: yes
+
+# ── Resolver + routing of Dunder Mifflin services ─────────────────────────────
+# dns-server lives on server-net (192.168.20.0/24), reachable only via trainee-pc,
+# so the default-route override immediately below must be in place before this
+# resolver can actually be reached - see the playbook-ordering note in playbook.yml
+# (trainee-pc's role runs BEFORE this one for exactly that reason).
+- name: Point resolver at scenario DNS server
+  copy:
+    dest: /etc/resolv.conf
+    content: |
+      nameserver 192.168.20.53
+      search mspc.lab
+    owner: root
+    group: root
+    mode: "0644"
+
+# ── Force all cross-subnet traffic through trainee-pc (the real in-path device) ─
+# This single route is what makes the attacker's position genuine rather than
+# simulated: everything MSPC sends to server-net (192.168.20.0/24) - SMTP to
+# mail.dundermifflin.lab, the key fetch, DNS queries, even the MTA-STS HTTPS
+# fetch - physically transits trainee-pc, which forwards/NATs it onward.
+- name: Point the default route at trainee-pc immediately (needed for DNS above)
+  command: ip route replace default via 192.168.10.5
+  changed_when: true
+
+- name: Deploy a unit to keep the default route pinned to trainee-pc
+  # Guards against DHCP lease renewal on this NIC handing the default route back
+  # to router-mspc. Re-asserting is cheap and idempotent, so a short timer is
+  # simpler and more portable across base-box network stacks (netplan/networkd
+  # vs NetworkManager) than hooking a specific renderer's lease-renewal event.
+  copy:
+    dest: /etc/systemd/system/mspc-route-pin.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Keep MSPC's default route pointed at trainee-pc
+      After=network.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/sbin/ip route replace default via 192.168.10.5
+
+- name: Deploy the route-pin timer (every 30 seconds)
+  copy:
+    dest: /etc/systemd/system/mspc-route-pin.timer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Run mspc-route-pin every 30 seconds
+
+      [Timer]
+      OnBootSec=10
+      OnUnitActiveSec=30
+      Unit=mspc-route-pin.service
+
+      [Install]
+      WantedBy=timers.target
+
+- name: Enable and start the route-pin timer
+  systemd:
+    name: mspc-route-pin.timer
+    enabled: yes
+    state: started
+    daemon_reload: yes
+
+# ── Packages ──────────────────────────────────────────────────────────────────
+- name: Install Python, gnupg, curl, dns tools
+  apt:
+    name:
+      - python3
+      - gnupg
+      - curl
+      - dnsutils
+      - ca-certificates
+    state: present
+    update_cache: yes
+  register: apt_install
+  retries: 3
+  delay: 10
+  until: apt_install is succeeded
+
+# ── Trust the MTA-STS CA (so the HTTPS policy fetch validates) ────────────────
+- name: Install the Dunder Mifflin MTA-STS CA certificate
+  copy:
+    src: /tmp/kypo-mta-sts-ca.crt
+    dest: /usr/local/share/ca-certificates/dm-mta-sts-ca.crt
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Update the system CA trust store
+  command: update-ca-certificates
+  changed_when: true
+
+# ── Michael's signing key ─────────────────────────────────────────────────────
+- name: Create MSPC working + GNUPG directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  loop:
+    - /opt/mspc
+    - /opt/mspc/gnupg
+
+- name: Generate Michael's signing key (used to sign confidential mail)
+  shell: |
+    GNUPGHOME=/opt/mspc/gnupg gpg --batch --pinentry-mode loopback --passphrase '' \
+      --quick-generate-key 'Michael Scott <michael@mspc.lab>' rsa2048 default never
+  args:
+    creates: /opt/mspc/gnupg/pubring.kbx
+  environment:
+    GNUPGHOME: /opt/mspc/gnupg
+
+# ── Sender config (flags live here; trainee-pc cannot read this host) ─────────
+- name: Create MSPC config directory
+  file:
+    path: /etc/mspc
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Deploy sender configuration (contains the per-sandbox flags)
+  template:
+    src: send.conf.j2
+    dest: /etc/mspc/send.conf
+    owner: root
+    group: root
+    mode: "0600"
+
+# ── Sender pipeline + timer ───────────────────────────────────────────────────
+- name: Deploy the MSPC send pipeline
+  copy:
+    src: send_mail.py
+    dest: /opt/mspc/send_mail.py
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy mspc-send systemd service
+  copy:
+    dest: /etc/systemd/system/mspc-send.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=MSPC scheduled mail sender
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/python3 /opt/mspc/send_mail.py
+      StandardOutput=append:/var/log/mspc-send.log
+      StandardError=append:/var/log/mspc-send.log
+
+- name: Deploy mspc-send systemd timer (every minute)
+  copy:
+    dest: /etc/systemd/system/mspc-send.timer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Run the MSPC mail sender every minute
+
+      [Timer]
+      OnBootSec=90
+      OnUnitActiveSec=60
+      Unit=mspc-send.service
+
+      [Install]
+      WantedBy=timers.target
+
+- name: Enable and start the mspc-send timer
+  systemd:
+    name: mspc-send.timer
+    enabled: yes
+    state: started
+    daemon_reload: yes

@@ -1,0 +1,295 @@
+---
+# mail-dm  ->  mail.dundermifflin.lab (192.168.20.20)
+# Three jobs, co-located on one host, ALL reached over the real network - MSPC's
+# default route sends everything through trainee-pc, which forwards it on here:
+#   1. Postfix SMTP receiver with a SELF-SIGNED STARTTLS cert (so L5's audit shows
+#      subject == issuer == mail.dundermifflin.lab), genuinely delivering
+#      dwight@dundermifflin.lab to a local Maildir.
+#   2. keyserver vhost: http://keys.dundermifflin.lab/dwight.asc (Dwight's genuine,
+#      FIXED public key). The CA cert is distributed to the other hosts by the
+#      controller `fetch` below, not over this vhost.
+#   3. MTA-STS policy site: https://mta-sts.dundermifflin.lab/.well-known/mta-sts.txt
+#      always served in "enforce" mode, CA-signed. It only takes EFFECT once the
+#      _mta-sts DNS record is published in Phase 3.
+
+# ── Release dpkg lock (unattended-upgrades) ───────────────────────────────────
+- name: Disable unattended-upgrades service
+  systemd:
+    name: unattended-upgrades
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+
+- name: Kill any running apt/dpkg processes and clear locks
+  shell: |
+    systemctl stop unattended-upgrades || true
+    killall unattended-upgrades apt apt-get || true
+    rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock
+    dpkg --configure -a
+  ignore_errors: yes
+
+# ── Resolver points at the scenario DNS ───────────────────────────────────────
+- name: Point resolver at scenario DNS server
+  copy:
+    dest: /etc/resolv.conf
+    content: |
+      nameserver 192.168.20.53
+      search dundermifflin.lab
+    owner: root
+    group: root
+    mode: "0644"
+
+# ── Preseed + install Postfix, nginx, tooling ─────────────────────────────────
+- name: Preseed Postfix mailer type
+  debconf:
+    name: postfix
+    question: postfix/main_mailer_type
+    vtype: select
+    value: "Internet Site"
+
+- name: Preseed Postfix mailname
+  debconf:
+    name: postfix
+    question: postfix/mailname
+    vtype: string
+    value: "mail.dundermifflin.lab"
+
+- name: Install Postfix, nginx, openssl
+  apt:
+    name:
+      - postfix
+      - nginx
+      - openssl
+      - ca-certificates
+    state: present
+    update_cache: yes
+  register: apt_install
+  retries: 3
+  delay: 10
+  until: apt_install is succeeded
+
+- name: Create local 'dwight' recipient (final delivery target)
+  user:
+    name: dwight
+    shell: /usr/sbin/nologin
+    create_home: yes
+
+# ── Self-signed STARTTLS certificate for the SMTP receiver ────────────────────
+- name: Create Postfix TLS directory
+  file:
+    path: /etc/postfix/tls
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Generate SELF-SIGNED SMTP certificate (issuer == subject)
+  shell: |
+    openssl req -x509 -newkey rsa:2048 -nodes \
+      -keyout /etc/postfix/tls/smtp.key \
+      -out /etc/postfix/tls/smtp.crt \
+      -days 3650 -sha256 \
+      -subj "/CN=mail.dundermifflin.lab/O=Dunder Mifflin/C=US"
+  args:
+    creates: /etc/postfix/tls/smtp.crt
+
+- name: Secure the SMTP private key
+  file:
+    path: /etc/postfix/tls/smtp.key
+    owner: root
+    group: root
+    mode: "0640"
+
+# ── Postfix main.cf ───────────────────────────────────────────────────────────
+# NOTE: no `compatibility_level` line - Ubuntu Focal ships Postfix 3.4, which
+# rejects the 3.6 major.minor form and refuses to start. Omitting it uses the
+# safe default.
+- name: Configure Postfix main.cf
+  copy:
+    dest: /etc/postfix/main.cf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      myhostname = mail.dundermifflin.lab
+      mydomain = dundermifflin.lab
+      myorigin = $mydomain
+      inet_interfaces = all
+      inet_protocols = ipv4
+      mydestination = $myhostname, dundermifflin.lab, localhost.localdomain, localhost
+      mynetworks = 127.0.0.0/8 192.168.10.0/24 192.168.20.0/24
+      home_mailbox = Maildir/
+      smtpd_banner = $myhostname ESMTP
+      biff = no
+      append_dot_mydomain = no
+      alias_maps = hash:/etc/aliases
+      alias_database = hash:/etc/aliases
+
+      # Opportunistic STARTTLS with the self-signed cert. mail-dm advertises
+      # STARTTLS normally; the stripping happens upstream at the trainee relay.
+      smtpd_tls_cert_file = /etc/postfix/tls/smtp.crt
+      smtpd_tls_key_file  = /etc/postfix/tls/smtp.key
+      smtpd_tls_security_level = may
+      smtpd_tls_loglevel = 1
+
+      smtpd_relay_restrictions = permit_mynetworks reject_unauth_destination
+  notify: restart postfix
+
+# ── Corporate CA + CA-signed cert for the MTA-STS HTTPS policy site ───────────
+# The MTA-STS policy must be served over authenticated HTTPS. We run a small CA,
+# sign the mta-sts host cert with it, and publish the CA so mail-mspc/trainee-pc
+# can trust it. (The SMTP cert above stays self-signed on purpose - that is L5.)
+- name: Create CA / web-cert directory
+  file:
+    path: /etc/ssl/mta-sts
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Generate MTA-STS CA key and certificate
+  shell: |
+    openssl genrsa -out /etc/ssl/mta-sts/ca.key 4096
+    openssl req -x509 -new -nodes -key /etc/ssl/mta-sts/ca.key -sha256 -days 3650 \
+      -out /etc/ssl/mta-sts/ca.crt \
+      -subj "/O=Dunder Mifflin/OU=Mail Security/CN=Dunder Mifflin MTA-STS CA"
+  args:
+    creates: /etc/ssl/mta-sts/ca.crt
+
+- name: Generate and sign the mta-sts.dundermifflin.lab certificate
+  shell: |
+    openssl genrsa -out /etc/ssl/mta-sts/site.key 2048
+    openssl req -new -key /etc/ssl/mta-sts/site.key -out /etc/ssl/mta-sts/site.csr \
+      -subj "/O=Dunder Mifflin/CN=mta-sts.dundermifflin.lab"
+    cat > /etc/ssl/mta-sts/site.ext <<'EXT'
+    basicConstraints=CA:FALSE
+    keyUsage=digitalSignature, keyEncipherment
+    subjectAltName=DNS:mta-sts.dundermifflin.lab
+    EXT
+    openssl x509 -req -in /etc/ssl/mta-sts/site.csr \
+      -CA /etc/ssl/mta-sts/ca.crt -CAkey /etc/ssl/mta-sts/ca.key -CAcreateserial \
+      -out /etc/ssl/mta-sts/site.crt -days 3650 -sha256 \
+      -extfile /etc/ssl/mta-sts/site.ext
+  args:
+    creates: /etc/ssl/mta-sts/site.crt
+
+# ── Web roots: keyserver (http) and MTA-STS policy (https) ────────────────────
+- name: Create keyserver web root
+  file:
+    path: /var/www/keys
+    state: directory
+    owner: www-data
+    group: www-data
+    mode: "0755"
+
+- name: Publish Dwight's genuine public key
+  copy:
+    src: dwight-pubkey.asc
+    dest: /var/www/keys/dwight.asc
+    owner: www-data
+    group: www-data
+    mode: "0644"
+
+- name: Create MTA-STS policy web root
+  file:
+    path: /var/www/mta-sts/.well-known
+    state: directory
+    owner: www-data
+    group: www-data
+    mode: "0755"
+
+- name: Deploy the MTA-STS enforce policy (served always; DNS record is the switch)
+  copy:
+    dest: /var/www/mta-sts/.well-known/mta-sts.txt
+    owner: www-data
+    group: www-data
+    mode: "0644"
+    content: |
+      version: STSv1
+      mode: enforce
+      mx: mail.dundermifflin.lab
+      max_age: 86400
+
+- name: Deploy nginx vhost for keys.dundermifflin.lab (HTTP)
+  copy:
+    dest: /etc/nginx/sites-available/keys
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      server {
+          listen 80;
+          server_name keys.dundermifflin.lab;
+          root /var/www/keys;
+          autoindex on;
+          location / { try_files $uri $uri/ =404; }
+      }
+  notify: restart nginx
+
+- name: Deploy nginx vhost for mta-sts.dundermifflin.lab (HTTPS)
+  copy:
+    dest: /etc/nginx/sites-available/mta-sts
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      server {
+          listen 443 ssl;
+          server_name mta-sts.dundermifflin.lab;
+          ssl_certificate     /etc/ssl/mta-sts/site.crt;
+          ssl_certificate_key /etc/ssl/mta-sts/site.key;
+          ssl_protocols TLSv1.2 TLSv1.3;
+          root /var/www/mta-sts;
+          location / { try_files $uri $uri/ =404; }
+      }
+  notify: restart nginx
+
+- name: Enable keys and mta-sts vhosts
+  file:
+    src: "/etc/nginx/sites-available/{{ item }}"
+    dest: "/etc/nginx/sites-enabled/{{ item }}"
+    state: link
+  loop:
+    - keys
+    - mta-sts
+  notify: restart nginx
+
+- name: Remove default nginx site
+  file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: restart nginx
+
+# ── Start services (robustly) ─────────────────────────────────────────────────
+- name: Validate the Postfix configuration
+  command: postfix check
+  register: postfix_check
+  changed_when: false
+  ignore_errors: yes
+
+- name: Ensure nginx is running and enabled
+  service:
+    name: nginx
+    state: restarted
+    enabled: yes
+
+- name: Ensure Postfix is running and enabled (do not fail the build if config is off)
+  service:
+    name: postfix
+    state: restarted
+    enabled: yes
+  register: postfix_start
+  ignore_errors: yes
+
+# ── Share Dwight's key + the CA cert with the other hosts via the controller ──
+- name: Fetch Dwight's public key to the controller (for mail-mspc / trainee-pc)
+  fetch:
+    src: /var/www/keys/dwight.asc
+    dest: /tmp/dwight-pubkey.asc
+    flat: yes
+
+- name: Fetch the MTA-STS CA cert to the controller (for mail-mspc / trainee-pc)
+  fetch:
+    src: /etc/ssl/mta-sts/ca.crt
+    dest: /tmp/kypo-mta-sts-ca.crt
+    flat: yes

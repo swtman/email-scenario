@@ -1,0 +1,22 @@
+# This is an Ansible Galaxy reequirements file. Ansible Galaxy is the package manager for reusable roles
+# These 3 are supposed to be included in EVERY scenario EXACTLY AS THEY APPEAR HERE
+
+# name: the local name the role is installed under; this is the identifier you'd use to invoke it
+# src: the source of the role, here it is the Git repository URL to clone the role from
+# scm: the SCM (Source Control Management system) is Git. This tells Galaxy to fetch this by cloning a git repo,
+# version: the exact Git ref to check out (here a commit hash)
+
+- name: kypo-user-access
+  src: https://gitlab.ics.muni.cz/muni-kypo-crp/backend-python/ansible-networking-stage/kypo-user-access.git
+  scm: git
+  version: 470b8b91
+
+- name: kypo-disable-qxl
+  src: https://gitlab.ics.muni.cz/muni-kypo/ansible-roles/disable-qxl.git
+  scm: git
+  version: 1.0.1
+
+- name: sandbox-logging
+  src: https://gitlab.ics.muni.cz/muni-kypo/ansible-roles/sandbox-logging.git
+  scm: git
+  version: 1.0.0

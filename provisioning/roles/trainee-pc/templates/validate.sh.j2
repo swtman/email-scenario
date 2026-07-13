@@ -1,0 +1,37 @@
+#!/bin/bash
+# Root-only validator (mode 0700). Writes each per-sandbox flag once its
+# condition is satisfied. The trainee cannot read this file, so the flags stay
+# secret; they only appear in ~/xxx_flag.txt when the trainee actually does the
+# work. Run every 20s by kypo-validate.timer.
+set -u
+GEN=1CFE7EE4BF0896DF347E8685924CA6BBDE2BF786
+H=/home/user
+
+write_flag() {   # $1 = target file, $2 = flag value
+  if [ ! -f "$1" ]; then
+    echo "$2" > "$1"
+    chown user:user "$1"
+    chmod 600 "$1"
+    echo "[+] wrote $1"
+  fi
+}
+
+# L6 - signed + encrypted baseline message exists on the workstation.
+if [ -f "$H/message.txt.asc" ] && grep -q "BEGIN PGP MESSAGE" "$H/message.txt.asc" 2>/dev/null; then
+  write_flag "$H/pgp_baseline_flag.txt" "{{ pgp_baseline_flag }}"
+fi
+
+# L10 - the key served on the channel no longer matches Dwight's genuine key.
+SERVED=$(gpg --show-keys --with-colons /opt/attacker/keyserve/dwight.asc 2>/dev/null | awk -F: '/^fpr:/{print $10; exit}')
+if [ -n "$SERVED" ] && [ "$SERVED" != "$GEN" ]; then
+  write_flag "$H/keyswap_flag.txt" "{{ keyswap_flag }}"
+fi
+
+# L14 - both layers hardened: MTA-STS record + pin record published in DNS AND a
+# recent deferral observed at the relay (MSPC refused to send in plaintext).
+MTASTS=$(dig +short TXT _mta-sts.dundermifflin.lab @192.168.20.53 2>/dev/null)
+PIN=$(dig +short TXT _dwightpin.dundermifflin.lab @192.168.20.53 2>/dev/null)
+if [ -n "$MTASTS" ] && [ -n "$PIN" ] \
+   && tail -n 60 /opt/attacker/relay.log 2>/dev/null | grep -q "data=no"; then
+  write_flag "$H/hardening_flag.txt" "{{ hardening_flag }}"
+fi

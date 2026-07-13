@@ -1,0 +1,14 @@
+$TTL 300
+@       IN  SOA ns.mspc.lab. admin.mspc.lab. (
+                2024010101 ; serial
+                3600       ; refresh
+                900        ; retry
+                604800     ; expire
+                300 )      ; negative cache TTL
+
+@       IN  NS   ns.mspc.lab.
+ns      IN  A    192.168.20.53
+
+; Michael Scott Paper Company mail
+@       IN  MX 10 mail.mspc.lab.
+mail    IN  A    192.168.10.10

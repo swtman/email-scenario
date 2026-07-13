@@ -1,0 +1,40 @@
+# For more details about APG Variables see
+# https://docs.platform.cyberrange.cz/user-guide-advanced/sandboxes/apg-variables/
+#
+# Each variable below matches an `answer_variable_name` in training-definition.json.
+# KYPO generates a unique value per sandbox and stores it for answer checking, so
+# flags cannot be shared between trainees. Provisioning reads them as {{ var_name }}.
+
+# L6 - written once the trainee's signed+encrypted baseline message exists.
+pgp_baseline_flag:
+  type: password
+  length: 16
+
+# L9 - embedded in the routine mail body (STRIP-FLAG=...), readable only once
+#      STARTTLS has been stripped and the plaintext is captured.
+strip_flag:
+  type: password
+  length: 16
+
+# L10 - written once the key served for Dwight no longer matches the genuine key.
+keyswap_flag:
+  type: password
+  length: 16
+
+# L11 - the confidential value carried inside the PGP-encrypted message body,
+#       recovered by the attacker after decrypting with the forged key.
+decrypt_flag:
+  type: password
+  length: 16
+
+# L13 - written by check-keytrust.sh once the published fingerprint is shown to
+#       differ from the genuine, previously recorded fingerprint.
+keytrust_flag:
+  type: password
+  length: 16
+
+# L14 - written once both layers are hardened (MTA-STS enforce + pinned key) and
+#       both re-run attacks fail.
+hardening_flag:
+  type: password
+  length: 16

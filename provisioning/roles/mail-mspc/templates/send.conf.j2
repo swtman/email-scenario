@@ -1,0 +1,21 @@
+# MSPC sender configuration (root-only). The trainee works from trainee-pc and
+# has no access to this host, so per-sandbox flags live here safely.
+STRIP_FLAG={{ strip_flag }}
+DECRYPT_FLAG={{ decrypt_flag }}
+
+# RELAY_HOST is now the REAL Dunder Mifflin mail server, resolved via real DNS.
+# trainee-pc is reached only because it is MSPC's default gateway (see the
+# route-pin unit in this role's tasks) - the interception is genuine, not a
+# pointed-at-the-attacker relay address.
+RELAY_HOST=mail.dundermifflin.lab
+RELAY_PORT=25
+MAIL_FROM=michael@mspc.lab
+RCPT_TO=dwight@dundermifflin.lab
+
+KEY_URL=http://keys.dundermifflin.lab/dwight.asc
+DNS_SERVER=192.168.20.53
+STS_DOMAIN=dundermifflin.lab
+
+GNUPGHOME=/opt/mspc/gnupg
+SIGNER=michael@mspc.lab
+LOG=/var/log/mspc-send.log

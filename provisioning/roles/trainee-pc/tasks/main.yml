@@ -1,0 +1,495 @@
+---
+# trainee-pc  ->  192.168.10.5 (mspc-net) / 192.168.20.5 (server-net)
+# The analyst + attacker workstation - and, genuinely, MSPC's default gateway.
+# trainee-pc is dual-homed across both scenario subnets and is the ONLY route
+# between them, so every byte MSPC sends to Dunder Mifflin really transits here:
+#   * IP forwarding + NAT (MASQUERADE) let normal traffic (DNS :53, the
+#     CA-authenticated MTA-STS HTTPS :443) pass straight through untouched.
+#   * iptables REDIRECT diverts SMTP (:25) and the key fetch (:80), destined for
+#     server-net, to local transparent proxies instead - that's the actual
+#     interception. See inpath_relay.py (:2525, redirected from :25) and
+#     key-intercept.service (:8080, redirected from :80).
+# On top of the gateway, this host also carries the /opt/attacker and
+# /opt/defender scripts the trainee runs, and the root-only validators that emit
+# the per-sandbox flags. GENUINE_FPR is the fixed fingerprint of Dwight's baked-in
+# key (public, not a secret): 1CFE7EE4BF0896DF347E8685924CA6BBDE2BF786.
+
+# ── Release dpkg lock ─────────────────────────────────────────────────────────
+- name: Disable unattended-upgrades service
+  systemd:
+    name: unattended-upgrades
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+
+- name: Kill any running apt/dpkg processes and clear locks
+  shell: |
+    systemctl stop unattended-upgrades || true
+    killall unattended-upgrades apt apt-get || true
+    rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock
+    dpkg --configure -a
+  ignore_errors: yes
+
+- name: Wait for dpkg lock to be released
+  shell: while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock 2>/dev/null; do sleep 2; done
+  timeout: 60
+  ignore_errors: yes
+
+# ── Console access + home dirs ────────────────────────────────────────────────
+- name: Configure SSH for Guacamole console access
+  copy:
+    dest: /etc/ssh/sshd_config.d/99-cr-settings.conf
+    content: |
+      PasswordAuthentication yes
+      KbdInteractiveAuthentication yes
+      ChallengeResponseAuthentication yes
+      UsePAM yes
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart ssh
+
+- name: Ensure trainee home + Desktop + loot directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: user
+    group: user
+    mode: "0755"
+  loop:
+    - /home/user
+    - /home/user/Desktop
+    - /home/user/loot
+
+# ── Resolver ────────────────────────────────────────────────────────────────
+# trainee-pc sits directly on server-net, so it reaches dns-server without
+# needing any routing help from itself.
+- name: Point resolver at scenario DNS server
+  copy:
+    dest: /etc/resolv.conf
+    content: |
+      nameserver 192.168.20.53
+      search mspc.lab
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Prevent NetworkManager from overwriting resolv.conf
+  copy:
+    dest: /etc/NetworkManager/conf.d/no-dns.conf
+    content: |
+      [main]
+      dns=none
+    owner: root
+    group: root
+    mode: "0644"
+  ignore_errors: yes
+
+- name: Ensure the local hostname resolves via /etc/hosts (avoids slow DNS lookups at login)
+  lineinfile:
+    path: /etc/hosts
+    line: "127.0.1.1 trainee-pc"
+    state: present
+
+# ── Tools ─────────────────────────────────────────────────────────────────────
+- name: Install analyst/attacker tooling
+  apt:
+    name:
+      - openssl
+      - swaks
+      - gnupg
+      - bind9-dnsutils
+      - curl
+      - python3
+      - iptables
+    state: present
+    update_cache: yes
+  register: apt_install
+  retries: 3
+  delay: 10
+  until: apt_install is succeeded
+
+# ── Gateway: IP forwarding + NAT + transparent-intercept redirects ────────────
+# This is what makes the attacker's in-path position real: MSPC's default route
+# points here (see roles/mail-mspc), so every packet MSPC sends to server-net
+# physically arrives on this host first.
+- name: Enable IP forwarding
+  copy:
+    dest: /etc/sysctl.d/99-trainee-gateway.conf
+    content: |
+      net.ipv4.ip_forward = 1
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload sysctl
+
+- name: Deploy the gateway/NAT/redirect setup script (idempotent; also reasserted at boot)
+  copy:
+    dest: /opt/attacker/setup-gateway.sh
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      # Turns trainee-pc into MSPC's real gateway onto server-net, and diverts
+      # only the two ports this scenario cares about to local proxies:
+      #   :25 (SMTP)      -> 127.0.0.1:2525 (inpath_relay.py)
+      #   :80 (key fetch) -> 127.0.0.1:8080 (key-intercept.service)
+      # DNS (:53) and the MTA-STS HTTPS policy (:443) are left to pass straight
+      # through untouched - the MTA-STS fetch stays CA-authenticated, which is
+      # the whole point of Level 14.
+      set -e
+      sysctl -w net.ipv4.ip_forward=1 >/dev/null
+
+      iptables -P FORWARD ACCEPT
+
+      iptables -t nat -C POSTROUTING -s 192.168.10.0/24 -j MASQUERADE 2>/dev/null || \
+        iptables -t nat -A POSTROUTING -s 192.168.10.0/24 -j MASQUERADE
+
+      iptables -t nat -C PREROUTING -d 192.168.20.0/24 -p tcp --dport 25 \
+        -j REDIRECT --to-port 2525 2>/dev/null || \
+        iptables -t nat -A PREROUTING -d 192.168.20.0/24 -p tcp --dport 25 \
+        -j REDIRECT --to-port 2525
+
+      iptables -t nat -C PREROUTING -d 192.168.20.0/24 -p tcp --dport 80 \
+        -j REDIRECT --to-port 8080 2>/dev/null || \
+        iptables -t nat -A PREROUTING -d 192.168.20.0/24 -p tcp --dport 80 \
+        -j REDIRECT --to-port 8080
+
+      # PREROUTING only catches FORWARDED traffic (MSPC's). The trainee's own
+      # commands on this box (L13's curl, check-keytrust.sh) go through OUTPUT
+      # instead, so mirror the :80 redirect there too - this is what makes
+      # "the analyst sees what MSPC sees" true for the key channel without an
+      # /etc/hosts trick. Deliberately NOT done for :25: key-intercept.service
+      # never makes outbound requests, so redirecting local :80 is safe, but
+      # inpath_relay.py's own upstream leg DOES dial out to mail-dm:25 - an
+      # OUTPUT rule for :25 would redirect that connection back to itself.
+      # L5's own openssl check from trainee-pc is unaffected either way: it
+      # goes straight to the real mail-dm, which is the direct, ungated view
+      # the analyst is meant to get.
+      iptables -t nat -C OUTPUT -d 192.168.20.0/24 -p tcp --dport 80 \
+        -j REDIRECT --to-port 8080 2>/dev/null || \
+        iptables -t nat -A OUTPUT -d 192.168.20.0/24 -p tcp --dport 80 \
+        -j REDIRECT --to-port 8080
+
+- name: Deploy trainee-gateway systemd service (applies the setup script at boot)
+  copy:
+    dest: /etc/systemd/system/trainee-gateway.service
+    content: |
+      [Unit]
+      Description=Enable IP forwarding, NAT and the transparent-intercept redirects
+      After=network.target
+      Before=inpath-relay.service key-intercept.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/opt/attacker/setup-gateway.sh
+
+      [Install]
+      WantedBy=multi-user.target
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Trust the Dunder Mifflin MTA-STS CA (for L14 https policy inspection)
+  copy:
+    src: /tmp/kypo-mta-sts-ca.crt
+    dest: /usr/local/share/ca-certificates/dm-mta-sts-ca.crt
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Update CA trust store
+  command: update-ca-certificates
+  changed_when: true
+
+# ── Directory layout ──────────────────────────────────────────────────────────
+- name: Create attacker/defender/validator directories
+  file:
+    path: "{{ item.p }}"
+    state: directory
+    owner: "{{ item.o }}"
+    group: "{{ item.o }}"
+    mode: "{{ item.m }}"
+  loop:
+    - { p: /opt/attacker, o: root, m: "0755" }
+    - { p: /opt/attacker/state, o: root, m: "0755" }
+    - { p: /opt/attacker/keyserve, o: root, m: "0755" }
+    - { p: /opt/defender, o: root, m: "0755" }
+    - { p: /opt/validators, o: root, m: "0700" }
+
+# ── Dwight's genuine key: for the trainee, the intercept, and the reference ────
+- name: Give the trainee Dwight's genuine public key (imported in L6/L7)
+  copy:
+    src: /tmp/dwight-pubkey.asc
+    dest: /home/user/dwight-pubkey.asc
+    owner: user
+    group: user
+    mode: "0644"
+
+- name: Store the genuine key as the intercept default and the restore reference
+  copy:
+    src: /tmp/dwight-pubkey.asc
+    dest: "{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - /opt/attacker/keyserve/dwight.asc
+    - /opt/attacker/genuine-dwight.asc
+
+# ── TSIG key for the defender DNS updates ─────────────────────────────────────
+- name: Install the TSIG key used by the defender scripts
+  copy:
+    src: /tmp/kypo-update.key
+    dest: /opt/defender/kypo-update.key
+    owner: root
+    group: root
+    mode: "0640"
+
+- name: Pre-create the relay log readable by the trainee
+  copy:
+    dest: /opt/attacker/relay.log
+    content: ""
+    owner: root
+    group: root
+    mode: "0644"
+    force: no
+
+# ── In-path SMTP proxy (real port 25 is REDIRECTed here to 2525) ──────────────
+# NOTE: After=network.target only (NOT network-online.target). Gating on
+# network-online + WantedBy=multi-user made graphical.target wait for the network
+# to be fully "online", which on the messy first boot delayed the GUI greeter and
+# caused Guacamole to disconnect. Restart=always covers any early start failure.
+- name: Deploy the in-path SMTP relay
+  copy:
+    src: inpath_relay.py
+    dest: /opt/attacker/inpath_relay.py
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy relay systemd service
+  copy:
+    dest: /etc/systemd/system/inpath-relay.service
+    content: |
+      [Unit]
+      Description=In-path SMTP proxy (attacker box; real traffic REDIRECTed here from :25)
+      After=network.target
+
+      [Service]
+      ExecStart=/usr/bin/python3 /opt/attacker/inpath_relay.py
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+    owner: root
+    group: root
+    mode: "0644"
+
+# ── Key intercept (real port 80 is REDIRECTed here to 8080) ───────────────────
+# Genuinely transparent now: real key requests for keys.dundermifflin.lab are
+# routed here by the gateway's REDIRECT rule (not DNS/hosts trickery). What it
+# serves is still a local static file, so swap-key.sh / restore-and-pin-key.sh
+# work completely unchanged - they just overwrite that file.
+- name: Deploy key intercept systemd service
+  copy:
+    dest: /etc/systemd/system/key-intercept.service
+    content: |
+      [Unit]
+      Description=Key distribution intercept (serves /dwight.asc)
+      After=network.target
+
+      [Service]
+      ExecStart=/usr/bin/python3 -m http.server 8080 --directory /opt/attacker/keyserve
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+    owner: root
+    group: root
+    mode: "0644"
+
+# ── /opt/attacker scripts ─────────────────────────────────────────────────────
+- name: Deploy starttls-strip.sh
+  copy:
+    dest: /opt/attacker/starttls-strip.sh
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      # Toggle STARTTLS stripping at the in-path relay.
+      case "$1" in
+        on)  mkdir -p /opt/attacker/state; touch /opt/attacker/state/strip
+             echo "[+] STARTTLS stripping ENABLED. MSPC's next send crosses in plaintext." ;;
+        off) rm -f /opt/attacker/state/strip
+             echo "[+] STARTTLS stripping disabled." ;;
+        *)   echo "Usage: $0 on|off"; exit 1 ;;
+      esac
+
+- name: Deploy swap-key.sh
+  copy:
+    dest: /opt/attacker/swap-key.sh
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      # Publish an arbitrary public key as Dwight's on the key channel.
+      F="${1:?Usage: swap-key.sh <pubkey-file>}"
+      cp "$F" /opt/attacker/keyserve/dwight.asc
+      echo "[+] Published $F as Dwight's key. MSPC will encrypt its next confidential mail to it."
+
+# ── /opt/defender scripts ─────────────────────────────────────────────────────
+- name: Deploy deploy-mta-sts.sh
+  copy:
+    dest: /opt/defender/deploy-mta-sts.sh
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      # Publish the _mta-sts DNS record so MSPC fetches the enforce policy.
+      nsupdate -k /opt/defender/kypo-update.key <<EOF
+      server 192.168.20.53
+      zone dundermifflin.lab
+      update add _mta-sts.dundermifflin.lab. 300 TXT "v=STSv1; id=$(date +%Y%m%d%H%M%S)"
+      send
+      EOF
+      echo "[+] MTA-STS enforcement published. Re-run the strip and check delivery."
+
+- name: Deploy restore-and-pin-key.sh
+  copy:
+    dest: /opt/defender/restore-and-pin-key.sh
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      # Restore Dwight's genuine key on the channel and pin its fingerprint in DNS.
+      GEN=1CFE7EE4BF0896DF347E8685924CA6BBDE2BF786
+      cp /opt/attacker/genuine-dwight.asc /opt/attacker/keyserve/dwight.asc
+      nsupdate -k /opt/defender/kypo-update.key <<EOF
+      server 192.168.20.53
+      zone dundermifflin.lab
+      update add _dwightpin.dundermifflin.lab. 300 TXT "$GEN"
+      send
+      EOF
+      echo "[+] Genuine key restored and fingerprint pinned. A swapped key will now be rejected."
+
+- name: Deploy check-delivery.sh
+  copy:
+    dest: /opt/defender/check-delivery.sh
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      # Confirm whether MSPC deferred delivery (refused plaintext) under MTA-STS.
+      if tail -n 60 /opt/attacker/relay.log 2>/dev/null | grep -q "data=no"; then
+          echo "[+] Delivery was DEFERRED: MSPC connected, saw no STARTTLS, and refused to send in plaintext."
+          echo "    MTA-STS enforcement is working - the downgrade is now loud, not silent."
+      else
+          echo "[-] No deferral observed yet. Make sure the strip is ON and wait ~60s for MSPC's next send."
+      fi
+
+- name: Deploy check-keytrust.sh
+  copy:
+    dest: /opt/defender/check-keytrust.sh
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/bin/bash
+      # Compare the currently published key against Dwight's genuine fingerprint.
+      GEN=1CFE7EE4BF0896DF347E8685924CA6BBDE2BF786
+      curl -s http://keys.dundermifflin.lab/dwight.asc -o /tmp/published-dwight.asc
+      FPR=$(gpg --show-keys --with-colons /tmp/published-dwight.asc 2>/dev/null | awk -F: '/^fpr:/{print $10; exit}')
+      echo "Published fingerprint: ${FPR:-<none>}"
+      echo "Genuine  fingerprint: ${GEN}"
+      if [ -n "$FPR" ] && [ "$FPR" != "$GEN" ]; then
+          echo "[!] MISMATCH - the published key is NOT Dwight's. This is the key-substitution attack."
+          sudo /opt/validators/write-keytrust.sh
+          echo "    Flag written to ~/keytrust_flag.txt"
+      else
+          echo "[+] The published key matches the genuine fingerprint."
+      fi
+
+# ── Root-only validators (contain the per-sandbox flags) ──────────────────────
+- name: Deploy the flag validator (root-only; timer-run)
+  template:
+    src: validate.sh.j2
+    dest: /opt/validators/validate.sh
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Deploy the keytrust flag writer (root-only; called by check-keytrust.sh)
+  template:
+    src: write-keytrust.sh.j2
+    dest: /opt/validators/write-keytrust.sh
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Deploy validator systemd service + timer
+  copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    content: "{{ item.content }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - name: kypo-validate.service
+      content: |
+        [Unit]
+        Description=KYPO flag validators
+        [Service]
+        Type=oneshot
+        ExecStart=/opt/validators/validate.sh
+        StandardOutput=append:/var/log/kypo-validate.log
+        StandardError=append:/var/log/kypo-validate.log
+    - name: kypo-validate.timer
+      content: |
+        [Unit]
+        Description=Run KYPO validators every 20 seconds
+        [Timer]
+        OnBootSec=45
+        OnUnitActiveSec=20
+        Unit=kypo-validate.service
+        [Install]
+        WantedBy=timers.target
+
+# ── sudoers for the trainee-run scripts ───────────────────────────────────────
+- name: Allow the trainee to run the attacker/defender scripts via sudo
+  copy:
+    dest: /etc/sudoers.d/user-scenario
+    owner: root
+    group: root
+    mode: "0440"
+    validate: "visudo -cf %s"
+    content: |
+      user ALL=(ALL) NOPASSWD: /opt/attacker/starttls-strip.sh
+      user ALL=(ALL) NOPASSWD: /opt/attacker/swap-key.sh
+      user ALL=(ALL) NOPASSWD: /opt/defender/deploy-mta-sts.sh
+      user ALL=(ALL) NOPASSWD: /opt/defender/restore-and-pin-key.sh
+      user ALL=(ALL) NOPASSWD: /opt/validators/write-keytrust.sh
+
+# ── Enable services ───────────────────────────────────────────────────────────
+# trainee-gateway.service goes first: it puts the NAT/REDIRECT rules in place
+# that the other two rely on to ever receive traffic.
+- name: Reload systemd and enable scenario services
+  systemd:
+    name: "{{ item }}"
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  loop:
+    - trainee-gateway.service
+    - inpath-relay.service
+    - key-intercept.service
+    - kypo-validate.timer

@@ -1,0 +1,11 @@
+#!/bin/bash
+# Root-only writer (mode 0700), invoked by /opt/defender/check-keytrust.sh via
+# sudo when the trainee confirms the published key does not match the genuine
+# fingerprint. Keeps the L13 flag out of any trainee-readable file.
+F=/home/user/keytrust_flag.txt
+if [ ! -f "$F" ]; then
+  echo "{{ keytrust_flag }}" > "$F"
+  chown user:user "$F"
+  chmod 600 "$F"
+fi
+echo "[+] keytrust flag ready at $F"

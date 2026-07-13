@@ -1,0 +1,130 @@
+---
+# DNS server for the email-encryption scenario.
+# Serves two authoritative zones (mspc.lab, dundermifflin.lab) and allows
+# dynamic updates to the dundermifflin.lab zone via a TSIG key. Phase 3 uses
+# those dynamic updates as the control plane for the two defender levers:
+#   * _mta-sts.dundermifflin.lab  TXT  -> turns MTA-STS enforcement on
+#   * _dwightpin.dundermifflin.lab TXT -> publishes the pinned genuine fingerprint
+# The trainee never edits mail-mspc/mail-dm directly; deploy-mta-sts.sh and
+# restore-and-pin-key.sh (on trainee-pc) publish these records via nsupdate+TSIG.
+
+# play responsible for installing the bind9, bind9utils, dnsutils packages
+- name: Install Bind9 and DNS utilities
+  apt:
+    name:
+      - bind9
+      - bind9utils
+      - dnsutils
+    state: present #this makes sure they are installed and also that won't be re-installed if already present (idempotent)
+    update_cache: yes #refreshes the package index first
+  register: apt_install #saves the task's result in a variable name 'apt_install'
+  retries: 3
+  delay: 10
+  until: apt_install is succeeded
+
+# this task runs a raw shell command and generates a TSIG key named 'kypo-update-key' using the HMAC-SHA256 algorithm, 
+# and '>' writes it into the file /etc/bind/kypo-update.key. That file contains the shared secret.
+# this is needed for Phase 3 of the scenario because we need dynamic updates to the zones to turn MTA_STS enforcement on and publish the genuine fingerprint of the recipient
+- name: Generate TSIG key for dynamic DNS updates
+  shell: |
+    tsig-keygen -a hmac-sha256 kypo-update-key > /etc/bind/kypo-update.key
+  args:
+    creates: /etc/bind/kypo-update.key #if that file already exists, skip this command so re-running the role won't regenerate (and change) the key.
+
+
+# this tasks declares the zones of the scenario
+# 'type master;' means that this server is primary (authoritative) for the specific zone
+- name: Configure named.conf.local (authoritative zones)
+  copy:
+    dest: /etc/bind/named.conf.local
+    content: |
+      // TSIG key used by the Phase 3 defender scripts on trainee-pc
+      include "/etc/bind/kypo-update.key";
+
+      zone "mspc.lab" {
+          type master; 
+          file "/var/lib/bind/db.mspc.lab";
+          allow-query { any; };
+      };
+
+      zone "dundermifflin.lab" {
+          type master;
+          file "/var/lib/bind/db.dundermifflin.lab";
+          allow-query { any; };
+          // Phase 3 publishes _mta-sts and _dwightpin TXT records here. That's why we need to allow dynamic updates for this zone but only form a client that has the TSIG secret.
+          allow-update { key "kypo-update-key"; };
+      };
+    owner: root #sets sthe file's ownership and Unix permissions
+    group: bind #is used because the `named` daemon runs as the `bind` user and must read this file.
+    mode: "0644" #means that owner can read+write, group and others can read
+  notify: restart bind9 #this is a handler notification and says that if this task changed the file, 
+                        #the handler 'restart bind9' at /handlers/main.yml must run once at the end of this task
+
+
+# Same copy/notify mechanics
+# directory "/var/cache/bind"; is the bind's working directory.
+# recursion yes; — allow this server to resolve names it isn't authoritative for (by asking upstream).
+# allow-recursion { 192.168.10.0/24; 192.168.20.0/24; localhost; }; — but only for clients on the scenario's two subnets (mspc-net and server-net) and the server itself.
+# forwarders { 8.8.8.8; 8.8.4.4; }; — when recursing, forward those external queries to Google's public resolvers. 
+# (In an isolated sandbox these may be unreachable — external names just fail — but your .lab zones still answer, so it doesn't matter.)
+# dnssec-validation no; — turn off DNSSEC cryptographic validation of upstream answers (unneeded in a closed lab; keeps things simple).
+# listen-on { any; }; and listen-on-v6 { any; }; — accept queries on all IPv4 and IPv6 interfaces.
+- name: Configure named.conf.options
+  copy:
+    dest: /etc/bind/named.conf.options
+    content: |
+      options {
+          directory "/var/cache/bind";
+          recursion yes;
+          allow-recursion { 192.168.10.0/24; 192.168.20.0/24; localhost; };
+          forwarders {
+              8.8.8.8;
+              8.8.4.4;
+          };
+          dnssec-validation no;
+          listen-on { any; };
+          listen-on-v6 { any; };
+      };
+    owner: root
+    group: bind
+    mode: "0644"
+  notify: restart bind9
+
+# template: — like copy, but it renders the source through Jinja2 first, filling in any {{ variables }}
+# src: db.mspc.lab.j2 — the source lives in the role's templates/ folder.
+# dest: /var/lib/bind/db.mspc.lab — where BIND expects the zone file (matching the path in named.conf.local).
+- name: Deploy mspc.lab zone file
+  template:
+    src: db.mspc.lab.j2
+    dest: /var/lib/bind/db.mspc.lab
+    owner: bind
+    group: bind
+    mode: "0644"
+  notify: restart bind9
+
+- name: Deploy dundermifflin.lab zone file
+  template:
+    src: db.dundermifflin.lab.j2
+    dest: /var/lib/bind/db.dundermifflin.lab
+    owner: bind
+    group: bind
+    mode: "0644"
+  notify: restart bind9
+
+# this task ensures the service is up and the earlier `notify: restart bind9` handler will restart it at the end if any config changed, so it picks the zones
+# service:  manages a system service (via systemd).
+# state: started  makes sure it's running now.
+# enabled: yes  makes sure it starts automatically on boot.
+- name: Ensure Bind9 is started and enabled
+  service:
+    name: bind9
+    state: started
+    enabled: yes
+
+- name: Fetch TSIG key to the controller for the trainee-pc defender scripts
+  # trainee-pc's role copies this to /opt/defender so deploy-mta-sts.sh and
+  # restore-and-pin-key.sh can run nsupdate against the dundermifflin.lab zone.
+  fetch:
+    src: /etc/bind/kypo-update.key
+    dest: /tmp/kypo-update.key
+    flat: yes

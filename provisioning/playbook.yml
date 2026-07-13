@@ -1,0 +1,69 @@
+---
+#This play refreshes the list of installable packages on every VM in the scenario's topology so later installs succeed.
+- name: Common setup — update apt cache
+  hosts: all #which hosts the task should be done on - here is all (all is a built-in group)
+  become: yes #privilege escalation - makes possible running the task as root via sudo (needed for package mngmt)
+  gather_facts: yes #collects facts about each host - needed later for the when condition
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: #the task run iff all the listed conditions are met
+        - ansible_os_family == "Debian" 
+        - inventory_hostname not in groups['routers']
+
+# Order matters, for two independent reasons:
+#  1. Artifact sharing: dns and mail-dm run first because they drop shared
+#     artifacts (Dwight's key, the MTA-STS CA, the TSIG key) onto the
+#     controller's /tmp for the mail-mspc and trainee-pc roles to pick up.
+#  2. Routing readiness: mspc-net and server-net are separate subnets and
+#     trainee-pc is the ONLY route between them (it's MSPC's default gateway -
+#     see roles/mail-mspc's route-pin unit). trainee-pc must therefore be fully
+#     configured (IP forwarding + NAT + transparent proxies up) BEFORE
+#     mail-mspc's role runs, because mail-mspc needs that path to even reach
+#     the DNS server (192.168.20.53) on server-net during its own provisioning.
+
+# applies the dns role to the dns-server host (VM)
+- name: Configure DNS server
+  hosts: dns-server
+  become: yes
+  roles:
+    - dns
+
+- name: Configure Dunder Mifflin mail / keyserver / MTA-STS host
+  hosts: mail-dm
+  become: yes
+  roles:
+    - mail-dm
+
+- name: Configure trainee workstation / in-path gateway (analyst + attacker)
+  hosts: trainee-pc
+  become: yes
+  roles:
+    - trainee-pc
+
+- name: Configure MSPC scheduled sender
+  hosts: mail-mspc
+  become: yes
+  roles:
+    - mail-mspc
+
+#
+- name: Disable QXL display driver
+  hosts: hosts # the group containing all the hosts defined in Topology definition.
+  gather_facts: yes
+  become: yes
+  tasks:
+    - include_role:
+        name: kypo-disable-qxl
+      when: ansible_os_family == "Debian"
+
+- name: Set up command logging
+  hosts: hosts
+  become: yes
+  roles:
+    - role: sandbox-logging
+      vars:
+        slf_destination_port: "{% if hostvars['man'] is defined %}514{% else %}515{% endif %}"
+...

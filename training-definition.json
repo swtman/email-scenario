@@ -1,0 +1,1060 @@
+{
+  "title": "Email Message Encryption",
+  "description": "Investigate how email is protected at two independent layers: transport encryption (SMTP STARTTLS/TLS), run by the organizations' mail servers, and end-to-end message encryption (PGP), which the individuals add on top for the messages that matter. Acting first as an analyst, establish a baseline of trust for both layers, including signing and encrypting a message and recording a genuine key fingerprint. Then switch to the attacker role: from an adversary-in-the-middle position, strip STARTTLS to capture plaintext mail, discover that PGP-encrypted messages survive, and escalate to substituting a victim's PGP public key so even 'encrypted' mail becomes readable. Finally, return to the defender role to detect both attacks and harden each layer, enforcing transport encryption with MTA-STS and defeating key substitution through out-of-band fingerprint verification.",
+  "prerequisites": [
+    "Basic Linux command line knowledge",
+    "Understanding of SMTP and how email is delivered between mail servers",
+    "Conceptual knowledge of TLS/HTTPS",
+    "Conceptual knowledge of public key cryptography"
+  ],
+  "outcomes": [
+    "Distinguish transport-layer (STARTTLS/TLS) encryption from end-to-end (PGP) message encryption",
+    "Inspect an SMTP session and judge whether STARTTLS/TLS protection is active and whether the certificate authenticates identity",
+    "Generate a PGP key pair and encrypt, sign, decrypt, and verify email messages",
+    "Explain and verify a PGP key fingerprint, and why out-of-band verification is what makes it trustworthy",
+    "Execute a STARTTLS downgrade (stripping) attack from an adversary-in-the-middle position",
+    "Execute a PGP public-key substitution attack against an unauthenticated key-distribution channel",
+    "Detect both attacks via transport downgrade evidence and PGP fingerprint mismatch",
+    "Deploy MTA-STS to enforce transport encryption and pin PGP key fingerprints to defeat substitution, and reason about the residual risk each control leaves"
+  ],
+  "state": "UNRELEASED",
+  "show_stepper_bar": true,
+  "levels": [
+    {
+      "title": "Two Layers of Email Confidentiality",
+      "level_type": "INFO_LEVEL",
+      "order": 0,
+      "estimated_duration": 0,
+      "minimal_possible_solve_time": null,
+      "content": "# Two Layers of Email Confidentiality\n\nWhen someone says an email is **encrypted**, it can mean one of **two very different things**. Telling them apart is the foundation of everything you'll do here.\n\n## Layer 1 — Transport encryption (STARTTLS / TLS)\nProtects the **connection** between mail servers. When one company's mail server hands a message to another's, TLS encrypts that hop so anyone tapping the wire sees only ciphertext. This layer is run by the **organizations' mail infrastructure** — the servers and their admins. The people sending the mail don't control it and usually can't even see whether it's working.\n\n## Layer 2 — End-to-end message encryption (PGP)\nProtects the **content itself**. The sender encrypts the message body with the recipient's public key, so only the recipient's private key can open it — not the mail servers, not anyone in between. This layer is run by the **individuals at the keyboard**. They add it *on top of* the transport layer, precisely because they can't see or trust what happens on the wire between two organizations they don't run.\n\n## Two layers, two owners, two failure modes\nTransport encryption is the companies' job; end-to-end encryption is the people's job. They defend against **different adversaries** and can **fail independently**. That independence is the entire reason a careful sender uses both — and it's what this scenario is built to show you.\n\n## The cast\nYou'll follow **Michael** (at the Michael Scott Paper Company) sending confidential email to **Dwight** (at Dunder Mifflin). Their companies' servers negotiate transport encryption between themselves. Michael and Dwight layer PGP on top for the messages that really matter.\n\n## Two hats, three phases\n- **Phase 1 - Analyst:** establish a trusted baseline for both layers.\n- **Phase 2 - Attacker:** from a position in the middle of the mail flow, strip the transport layer, discover what survives, then go after the trust in the keys themselves.\n- **Phase 3 - Analyst:** detect what happened and harden both layers so the next attempt fails loudly.\n\n## One question to carry with you\nBefore you begin, commit to an answer: **if an eavesdropper tapped the wire between the two mail servers and copied every byte, which of the two layers - if either - would still keep Michael's confidential message secret?** Hold onto your prediction. In Phase 2 you'll get to test it yourself."
+    },
+    {
+      "title": "Email Encryption 101: STARTTLS",
+      "level_type": "TRAINING_LEVEL",
+      "order": 1,
+      "estimated_duration": 5,
+      "minimal_possible_solve_time": null,
+      "answer": "STARTTLS",
+      "answer_variable_name": null,
+      "content": "# Email Encryption 101: STARTTLS\n\nEmail moves between servers over **SMTP** (Simple Mail Transfer Protocol). By default SMTP is **plaintext** - every command, and the whole message, travels in the clear, readable by anyone watching the connection.\n\n## Two ways to wrap SMTP in TLS\n- **Implicit TLS:** the client connects to a **dedicated encrypted port** (for example 465) that is protected from the very first byte. TLS first, SMTP spoken *inside* it.\n- **Opportunistic TLS (STARTTLS):** the client connects in **plaintext** on the normal port, *asks* whether the server supports encryption, and if it does, upgrades the **existing** connection to TLS in place - same port, encryption bolted on mid-conversation.\n\nServer-to-server delivery - the hop between two companies' mail servers, on **port 25** - overwhelmingly uses the second style. That's the hop this scenario is about.\n\n## What the conversation actually looks like\nWhen one mail server connects to another, the exchange **begins in cleartext**:\n\n```\nS: 220 mail.dundermifflin.lab ESMTP ready\nC: EHLO mail.mspc.lab\nS: 250-mail.dundermifflin.lab\nS: 250-STARTTLS            <-- server advertises it supports the upgrade\nS: 250 SIZE 10485760\nC: STARTTLS                <-- client asks to upgrade\nS: 220 Ready to start TLS\n   << TLS handshake here; everything after this point is encrypted >>\nC: EHLO mail.mspc.lab      (sent again, now inside TLS)\nC: MAIL FROM:<michael@mspc.lab>\n...\n```\n\nThe client's **EHLO** greeting asks the server to list its capabilities. If **STARTTLS** appears in that list, the client issues the upgrade command, the server replies **220 Ready to start TLS**, both sides run a TLS handshake over the existing connection, and everything afterward is encrypted.\n\n## Why \"opportunistic\" is also the weakness\nTwo details will matter enormously in Phase 2:\n1. The capability list and the STARTTLS request happen **in plaintext, before any encryption exists** - so anyone in the path can read *and alter* that part of the conversation.\n2. **Opportunistic** means the client **falls back to plaintext** if the upgrade isn't offered. It would rather deliver the mail unprotected than not deliver it at all.\n\nPut those together and you have the seam an attacker pries open: remove the `STARTTLS` line from the server's advertised capabilities, and the client - seeing no offer - simply delivers in cleartext, none the wiser. You'll do exactly that later.\n\n**Question:** What is the name of the single SMTP command a client sends to upgrade a plaintext connection to an encrypted (TLS) one?",
+      "solution": "The client sends **STARTTLS** after EHLO; the server replies `220 Ready to start TLS`, and both sides run a TLS handshake over the existing connection. Because the negotiation *begins in plaintext*, an in-path attacker can tamper with it - the basis of the downgrade attack you will run in Phase 2.\n\nEnter **STARTTLS** as the answer.",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "Think about the SMTP conversation",
+          "content": "After EHLO, the server lists its capabilities. One of them begins the TLS upgrade - its name literally describes starting TLS.",
+          "hint_penalty": 10,
+          "order": 0
+        }
+      ],
+      "incorrect_answer_limit": 3,
+      "attachments": [],
+      "max_score": 50,
+      "variant_answers": false,
+      "reference_solution": [],
+      "mitre_techniques": [],
+      "expected_commands": [],
+      "commands_required": false
+    },
+    {
+      "title": "Public Keys, PGP & Fingerprints",
+      "level_type": "TRAINING_LEVEL",
+      "order": 2,
+      "estimated_duration": 7,
+      "minimal_possible_solve_time": null,
+      "answer": "public key",
+      "answer_variable_name": null,
+      "content": "# Public Keys, PGP & Fingerprints\n\nTransport encryption protects the *connection*. **PGP** protects the *content*, end to end, using **public-key cryptography**. This level covers the three ideas the rest of the scenario leans on: the key pair, encrypting to someone, and the fingerprint that tells you a key is really theirs.\n\n## The key pair\nEvery PGP user owns two mathematically linked keys:\n- a **public key**, shared freely with anyone;\n- a **private key**, kept secret and never shared.\n\nWhatever one key locks, only the other can unlock.\n\n## Sending Dwight something only he can read\nTo email Dwight confidentially, Michael encrypts with **Dwight's public key**. From that moment, only **Dwight's private key** can decrypt it - and that private key never leaves Dwight's possession, so not even the mail servers on the path can read the body.\n\nWorth pausing on: could Michael's *own* private key reopen the message he just encrypted? No - it was locked to Dwight's public key, so only Dwight's private key fits. That asymmetry is the entire point of public-key crypto.\n\n## The catch - is this really Dwight's key?\nAnyone can generate a key pair and label it \"Dwight Schrute.\" Encrypt to the wrong key and you've handed your secret to an impostor. So how do you know a public key genuinely belongs to Dwight?\n\n## Fingerprints\nA **fingerprint** is a cryptographic **hash of the public key itself** - for a modern OpenPGP key, a 40-character hexadecimal value, usually shown in ten groups of four. Two properties make it useful:\n- **It is unique to the key.** Change even one bit of the key and the fingerprint changes completely, so no two distinct keys share one. The fingerprint *is* the key's cryptographic identity, compressed to something a human can actually handle.\n- **It is short enough to check by hand.** You can't compare two full public keys by eye - but you *can* read forty characters down a phone line.\n\n## Why the fingerprint must travel out-of-band\nHere is the subtle part. A fingerprint only proves something if you learn its **genuine** value through a channel the attacker does *not* control - a phone call, an in-person meeting, a printed card. If you accept the key **and** its claimed fingerprint over the same untrusted channel, an attacker who swapped the key simply swaps the fingerprint to match, and you would never know. The security doesn't come from the fingerprint itself; it comes from verifying it **out of band**. (Dwight, naturally, would insist on reciting all forty characters in person. Twice.)\n\nYou'll record Dwight's genuine fingerprint in Phase 1 - and in Phase 3, that single recorded value is what exposes an attacker who substitutes his key.\n\n**Question:** When Michael sends a confidential PGP message to Dwight, which of Dwight's two keys does he encrypt it with? (two words, all lowercase)",
+      "solution": "You encrypt with the recipient's **public key**, and only their matching **private key** can decrypt the message. The private key never needs to be shared, which is what makes public-key cryptography practical. Verifying that a public key truly belongs to its claimed owner, by checking its **fingerprint** out-of-band, is the weak point an attacker targets later in this scenario.\n\nEnter **public key** as the answer.",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "Think about what gets shared",
+          "content": "One of the two keys is meant to be handed out to everyone while the other is kept secret. You encrypt with the key the recipient shares publicly.",
+          "hint_penalty": 10,
+          "order": 0
+        }
+      ],
+      "incorrect_answer_limit": 3,
+      "attachments": [],
+      "max_score": 50,
+      "variant_answers": false,
+      "reference_solution": [],
+      "mitre_techniques": [],
+      "expected_commands": [],
+      "commands_required": false
+    },
+    {
+      "title": "How Email Flows, and Where Each Layer Breaks",
+      "level_type": "INFO_LEVEL",
+      "order": 3,
+      "estimated_duration": 0,
+      "minimal_possible_solve_time": null,
+      "content": "# How Email Flows, and Where Each Layer Breaks\n\nYou know the two layers in principle. Here is the concrete environment you'll work in, and the exact point where each layer can fail.\n\n## The mail flow in this scenario\nWhen Michael sends confidential mail to Dwight, it travels:\n\n`michael@mspc.lab -> mail.mspc.lab -> (network) -> mail.dundermifflin.lab -> dwight@dundermifflin.lab`\n\n**STARTTLS** protects the middle hop between the two mail servers. **PGP**, when Michael uses it, protects the message body the entire way - so that neither mail server, nor anyone on the network between them, can read it.\n\n## Where each layer breaks\n- **Transport (STARTTLS):** the upgrade is opportunistic and negotiated in the clear. An attacker in the path can delete the server's STARTTLS offer, so the sender never upgrades and the whole message crosses the network in plaintext.\n- **Message (PGP):** encryption is only as trustworthy as the public key you use. If an attacker convinces Michael to encrypt with *their* key instead of Dwight's, the \"encrypted\" mail is readable by the attacker and useless to Dwight. The math never breaks - the **trust in the key** does.\n\nThese two failures are **independent**: one can happen while the other holds. That is the whole experiment you're about to run.\n\n## Your position and your toolkit\nYou'll perform every task - analyst *and* attacker - from a single workstation, **trainee-pc**. The tools are already installed:\n- **openssl** - inspect TLS sessions and certificates [(documentation)](https://docs.openssl.org/master/)\n- **swaks** - script and send test email over SMTP [(documentation)](https://www.jetmore.org/john/code/swaks/)\n- **gpg** - generate keys, encrypt, decrypt, **sign, verify**, read fingerprints [(documentation)](https://www.gnupg.org/documentation/)\n- **dig** - query DNS records [(documentation)](https://bind9.readthedocs.io/en/stable/manpages.html#dig-dns-lookup-utility)\n- **curl** - fetch files and policies over HTTP/HTTPS [(documentation)](https://curl.se/docs/)\n\n## What's next\nNext you'll connect to trainee-pc. Phase 1 has you confirm both protections are currently healthy and **record the evidence** you'll need later to prove an attack happened."
+    },
+    {
+      "title": "Connect to the Trainee Workstation",
+      "level_type": "ACCESS_LEVEL",
+      "order": 4,
+      "estimated_duration": 0,
+      "minimal_possible_solve_time": null,
+      "passkey": "begin-audit",
+      "cloud_content": "# Connect to the Trainee Workstation\n\nYou'll perform every task in this training - analyst and attacker - from one machine: **trainee-pc**.\n\n## Open a console\nIn the topology view on the right, right-click **trainee-pc** and choose **Open console**. Log in with:\n- Username: **user**\n- Password: **Password123**\n\nPrefer your own terminal (easier copy-paste)? Click **Get SSH access** to download the ZIP and follow the [KYPO SSH documentation](https://docs.crp.kypo.muni.cz/user-guide-advanced/sandboxes/sandbox-access/#user-access).\n\n## Verify your toolkit and reach\nBefore you start, confirm two things: that your tools exist, and that you can actually reach Dwight's mail server. Check three points, and try to work out the commands yourself first - you met all the tools in the last two levels:\n1. The five tools are on your PATH. *(think `which`)*\n2. `mail.dundermifflin.lab` resolves in DNS. *(think `dig`)*\n3. Its SMTP service answers on port 25 and will start a TLS session. *(think an `openssl` STARTTLS probe)*\n\n**What does healthy look like?** Each tool prints a path; `dig` returns an address for `mail.dundermifflin.lab`; the SMTP server answers and completes a STARTTLS handshake.\n\n<details><summary><b>Stuck? Click for the exact commands.</b></summary>\n\n```bash\n# 1. Are the tools installed? Each should print a path.\nwhich openssl swaks gpg dig curl\n\n# 2. Does Dwight's mail server resolve? Should print an IP address.\ndig +short mail.dundermifflin.lab\n\n# 3. Does SMTP answer and offer STARTTLS? Should print a CONNECTED line.\nopenssl s_client -starttls smtp -connect mail.dundermifflin.lab:25 </dev/null 2>/dev/null | head -n 1\n```\n\nIf a tool is missing, DNS returns nothing, or the server doesn't answer, provisioning may still be finishing - wait 60 seconds and retry.\n\n</details>\n\n## Begin\nOnce you're in and your checks pass, submit the passkey **begin-audit** to start Phase 1.",
+      "local_content": "Access via your local terminal if applicable."
+    },
+    {
+      "title": "Audit the Transport Layer",
+      "level_type": "TRAINING_LEVEL",
+      "order": 5,
+      "estimated_duration": 12,
+      "minimal_possible_solve_time": null,
+      "answer": "self signed",
+      "answer_variable_name": null,
+      "content": "# Phase 1 - Analyst: Audit the Transport Layer\n\nYour job as the analyst is to establish a **transport baseline**: prove that mail from MSPC to Dunder Mifflin is protected in transit right now, and understand what that protection does and doesn't guarantee.\n\nA STARTTLS session presents an X.509 **certificate**, binding a name (like `mail.dundermifflin.lab`) to a public key and **vouched for by an issuer**. If a trusted Certificate Authority signed it, the name is authenticated. If the certificate signed *itself*, the encryption still works - but nothing independent vouches that you're really talking to Dunder Mifflin, only to *whoever answered*.\n\n## Meet openssl\n`openssl` is a command-line toolkit made of many subcommands, each doing one cryptographic job. Two matter here.\n\n**`openssl s_client`** - acts as a TLS *client*: it connects to a server, performs a TLS handshake, and prints what it sees, including the server's certificate. Key options:\n- `-connect <host>:<port>` - where to connect.\n- `-starttls <protocol>` - instead of expecting TLS immediately, first speak the given protocol (`smtp`, `imap`, `pop3`...) and issue its STARTTLS upgrade *before* the handshake. This is how you inspect an opportunistic-TLS service on port 25.\n- Tip: append `</dev/null` so the client closes the session after the handshake instead of waiting for input.\n\n**`openssl x509`** - parses and prints details of an X.509 certificate. Key options:\n- `-noout` - don't print the big encoded certificate blob.\n- `-subject` - print the Subject (the identity the cert claims).\n- `-issuer` - print the Issuer (who signed/vouched for it).\n- `-fingerprint`, `-dates`, `-serial` - other fields you can pull.\n\nYou inspect a server's certificate by **piping** the handshake from `s_client` into `x509`. The general shape is:\n\n```\nopenssl s_client -starttls <proto> -connect <host>:<port> </dev/null 2>/dev/null | openssl x509 -noout <fields...>\n```\n\nYour task is to fill in the protocol, host, port, and the two fields you need to compare.\n\n## Your task\nOpen a STARTTLS session to `mail.dundermifflin.lab` on port 25, capture the certificate, and inspect **both** its subject and its issuer.\n\n**Question:** Compare the certificate's **subject** and **issuer**. What kind of certificate is this? Answer in two words describing a certificate whose issuer is the same as its subject.",
+      "solution": "Assemble the two-stage pipeline:\n\n```bash\nopenssl s_client -starttls smtp -connect mail.dundermifflin.lab:25 </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer\n```\n\nThe **subject** and **issuer** lines carry the same CN (`mail.dundermifflin.lab`), which means the certificate signed itself: it is **self signed**. Transport encryption is active (the handshake completes and a cert is returned), but because no independent CA vouches for the name, the *identity* is not authenticated, only the channel is encrypted. Keep this in mind: it is part of why an in-path attacker can interfere with the opportunistic upgrade in Phase 2.\n\n**Answer:** self signed",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "Which values go in the blanks?",
+          "content": "From the general shape in *Meet openssl*, the protocol is `smtp`, the host is `mail.dundermifflin.lab`, and the port is `25`. Start by just getting a handshake: `openssl s_client -starttls smtp -connect mail.dundermifflin.lab:25 </dev/null`",
+          "hint_penalty": 5,
+          "order": 0
+        },
+        {
+          "title": "Which two fields, and how to chain them",
+          "content": "Pipe the handshake into the certificate parser and ask for the two fields that reveal trust: `-subject` (what the cert claims) and `-issuer` (who signed it). Skeleton: `<handshake command> | openssl x509 -noout -subject -issuer`",
+          "hint_penalty": 10,
+          "order": 1
+        },
+        {
+          "title": "Full command and how to read it",
+          "content": "Run: `openssl s_client -starttls smtp -connect mail.dundermifflin.lab:25 </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer`. Look at the `CN = ...` on each line. If the subject's CN and the issuer's CN are identical, the certificate signed itself - that is the two-word answer the question describes.",
+          "hint_penalty": 15,
+          "order": 2
+        }
+      ],
+      "incorrect_answer_limit": 3,
+      "attachments": [],
+      "max_score": 100,
+      "variant_answers": false,
+      "reference_solution": [],
+      "mitre_techniques": [],
+      "expected_commands": [
+        "openssl s_client -starttls smtp -connect mail.dundermifflin.lab:25",
+        "openssl x509 -noout -subject -issuer"
+      ],
+      "commands_required": true
+    },
+    {
+      "title": "Encrypt and Sign the Baseline Message",
+      "level_type": "TRAINING_LEVEL",
+      "order": 6,
+      "estimated_duration": 12,
+      "minimal_possible_solve_time": null,
+      "answer": null,
+      "answer_variable_name": "pgp_baseline_flag",
+      "content": "# Phase 1 - Analyst: Encrypt *and* Sign the Baseline Message\n\nNow establish the message-layer baseline. Your goal is a message with **two** properties:\n- **Confidential** - only Dwight can read it. (Encrypt with *Dwight's public key*.)\n- **Authentic** - Dwight can prove it came from Michael and wasn't altered. (Sign with *Michael's private key*.)\n\nA signature is encryption's mirror image: you lock a hash of the message with *your* private key, and anyone holding *your* public key can verify it - proving authorship and integrity. Best practice is to do both at once: **sign-and-encrypt**.\n\n## Meet gpg\n`gpg` (GNU Privacy Guard) is the command-line OpenPGP tool. It manages your keyring and performs the encrypt/decrypt/sign/verify operations. The options you'll use across this scenario:\n\n**Key management**\n- `--quick-generate-key '<Name> <email>'` - create a new key pair from a single user-ID string.\n- `--import <file>` - add someone's public key to your keyring.\n- `--list-keys` / `--list-secret-keys` - show public / private keys you hold.\n- `--fingerprint <id>` - show a key's fingerprint.\n\n**Protecting a message**\n- `--encrypt` (`-e`) - encrypt to a recipient's public key.\n- `--sign` (`-s`) - sign with your private key.\n- `--recipient <id>` (`-r`) - who to encrypt for.\n- `--armor` (`-a`) - output ASCII text (the `-----BEGIN PGP MESSAGE-----` block) instead of raw binary.\n\n**Reading a message**\n- `--decrypt <file>` - decrypt, and verify any signature, using your private key.\n\n**Handy**\n- `--trust-model always` - proceed without the \"this key isn't certified\" prompt once you've decided to trust a key yourself.\n\nOptions combine - `-sea` is the same as `--sign --encrypt --armor`.\n\n## Step 1 - Your identity: Michael's key pair\nSigning needs a private key of your own. Generate Michael's key pair using the identity `Michael Scott <michael@mspc.lab>`.\n\n*(Hold onto this. In Phase 2 you'll generate another key - but one that lies about whose it is. gpg lets you do both, and that is exactly the problem the message layer must solve.)*\n\n## Step 2 - Import Dwight's public key\nDwight's public key is at `~/dwight-pubkey.asc`. Import it so you can encrypt to him, and confirm it's in your keyring.\n\n## Step 3 - Write and protect the message\nWrite a short confidential message to a file, then produce a **single armored output that is both signed by Michael and encrypted to Dwight**. Combine the four options that sign, encrypt, armor, and name the recipient.\n\n## Step 4 - Confirm\nInspect the result. It should begin with `-----BEGIN PGP MESSAGE-----`: an opaque block - exactly what every mail server on the path would see, even if transport encryption were stripped away. Remember this; it's what survives the first attack in Phase 2.\n\n## Flag\nA validation script checks for your signed-and-encrypted file and writes a flag once it's present. Read it and submit its contents.",
+      "solution": "Generate your key, import Dwight's, then sign-and-encrypt:\n\n```bash\ngpg --quick-generate-key 'Michael Scott <michael@mspc.lab>'\ngpg --import ~/dwight-pubkey.asc\necho 'Q3 paper supply figures - CONFIDENTIAL' > ~/message.txt\ngpg --sign --encrypt --armor --recipient dwight@dundermifflin.lab ~/message.txt\n```\n\nThe result, `~/message.txt.asc`, is an ASCII-armored PGP block that is both signed by Michael and readable only by Dwight. The validation script detects it and writes your flag.",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "How do I create Michael's key?",
+          "content": "Use gpg's quick mode with a single user-ID string: `gpg --quick-generate-key 'Michael Scott <michael@mspc.lab>'`. Confirm it exists with `gpg --list-secret-keys`.",
+          "hint_penalty": 10,
+          "order": 0
+        },
+        {
+          "title": "Import Dwight, and the four options you need",
+          "content": "Import his key: `gpg --import ~/dwight-pubkey.asc`. To protect the message, combine four options - sign it, encrypt it, armor the output, and name the recipient: `--sign --encrypt --armor --recipient dwight@dundermifflin.lab`.",
+          "hint_penalty": 10,
+          "order": 1
+        },
+        {
+          "title": "Full command and the trust warning",
+          "content": "Full command: `gpg --sign --encrypt --armor --recipient dwight@dundermifflin.lab ~/message.txt`. A warning that Dwight's key isn't certified is harmless. If gpg refuses outright, add `--trust-model always`. The result is `~/message.txt.asc`, and the validation script writes your flag once it detects it.",
+          "hint_penalty": 12,
+          "order": 2
+        }
+      ],
+      "incorrect_answer_limit": 3,
+      "attachments": [],
+      "max_score": 100,
+      "variant_answers": true,
+      "reference_solution": [],
+      "mitre_techniques": [],
+      "expected_commands": [
+        "gpg --quick-generate-key",
+        "gpg --import",
+        "gpg --sign --encrypt"
+      ],
+      "commands_required": true
+    },
+    {
+      "title": "Record Dwight's Trusted Fingerprint",
+      "level_type": "TRAINING_LEVEL",
+      "order": 7,
+      "estimated_duration": 10,
+      "minimal_possible_solve_time": null,
+      "answer": "1CFE7EE4BF0896DF347E8685924CA6BBDE2BF786",
+      "answer_variable_name": null,
+      "content": "# Phase 1 - Analyst: Record Dwight's Trusted Fingerprint\n\nThis is the most important record you'll make in Phase 1. In Level 2 you learned *what* a fingerprint is and why it only means something when verified out-of-band. Now you'll capture Dwight's **genuine** fingerprint and treat it as your trusted baseline - the value you'll compare against in Phase 3 to catch a key-substitution attack.\n\n## The out-of-band ritual\nIn the real world you would never trust a fingerprint read off the *same* channel that delivered the key - an attacker who swapped the key would just swap the fingerprint to match. You confirm it with Dwight through a channel an attacker can't sit in: a phone call where he reads all forty characters aloud, an in-person check, a value printed on his card. For this exercise, treat the key you imported in Level 6 as already verified with the real Dwight (over the beet-farm landline, naturally). Your job is to read its fingerprint and record it.\n\n## Your task\nDisplay the fingerprint of Dwight's public key - the one for `dwight@dundermifflin.lab` that you imported in Level 6. You saw the relevant gpg option in the *Meet gpg* reference.\n\nThe fingerprint is a **40-character hexadecimal value**, shown as ten groups of four. Record it somewhere you can find it again in Phase 3 - this trusted value is the whole point of the exercise.\n\n**Submit Dwight's fingerprint as a single 40-character string, no spaces (uppercase hex).**",
+      "solution": "Display the fingerprint:\n\n```bash\ngpg --fingerprint dwight@dundermifflin.lab\n```\n\nRead the 40-character hex value printed in groups of four, directly beneath the **pub** line, and submit it with the spaces removed. This is the cryptographic identity of Dwight's genuine key. In Phase 3 the substituted key will have a **different** fingerprint, and that mismatch is exactly how you will catch the attack.\n\n**Answer:** 1CFE7EE4BF0896DF347E8685924CA6BBDE2BF786",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "Which gpg option shows a fingerprint?",
+          "content": "From the *Meet gpg* list, the option that prints a key's fingerprint is `--fingerprint`. Point it at Dwight: `gpg --fingerprint dwight@dundermifflin.lab`. The fingerprint is the line of hex digits, grouped in fours, directly beneath the `pub` line.",
+          "hint_penalty": 8,
+          "order": 0
+        },
+        {
+          "title": "How do I submit it without spaces?",
+          "content": "The answer must be one unbroken 40-character string. Either delete the spaces by hand, or print it pre-formatted: `gpg --with-colons --fingerprint dwight@dundermifflin.lab | grep '^fpr' | head -1 | cut -d: -f10`",
+          "hint_penalty": 10,
+          "order": 1
+        }
+      ],
+      "incorrect_answer_limit": 3,
+      "attachments": [],
+      "max_score": 100,
+      "variant_answers": false,
+      "reference_solution": [],
+      "mitre_techniques": [],
+      "expected_commands": [
+        "gpg --fingerprint dwight@dundermifflin.lab"
+      ],
+      "commands_required": true
+    },
+    {
+      "title": "The Attacker's Perspective: Adversary in the Middle",
+      "level_type": "INFO_LEVEL",
+      "order": 8,
+      "estimated_duration": 0,
+      "minimal_possible_solve_time": null,
+      "content": "# The Attacker's Perspective: Adversary in the Middle\n\nYou've confirmed both protections are healthy. Now change hats. For the rest of Phase 2 you are the attacker.\n\n## Your position\nBoth attacks rely on one thing: you sit **in the path** of MSPC's outbound mail, between `mail.mspc.lab` and `mail.dundermifflin.lab`. From there you can read and modify traffic as it passes. In this lab that position has been arranged for you, so you can focus on the techniques rather than on getting into place.\n\nHow would an attacker reach it in the real world? ARP spoofing on the local network, a rogue router or Wi-Fi access point, a compromised DNS server, or a tapped link at an ISP. Gaining the position is a separate skill this scenario assumes. In ATT&CK terms, this is **Adversary-in-the-Middle (T1557)**.\n\n## The plan - two attacks, escalating\n1. **Strip STARTTLS (transport layer).** Remove the server's STARTTLS offer so the sender never upgrades, and the whole message crosses the network in plaintext for you to capture.\n2. **Substitute the PGP key (message layer).** Tamper with the key-distribution channel so MSPC encrypts to your key instead of Dwight's.\n\nThe in-path plumbing is staged for you under `/opt/attacker/` - building an AiTM relay is a separate craft; here you wield one already in place and focus on what the attacks *do*.\n\n## Predict before you attack\nYou leave Phase 1 with two protections up: transport encryption (STARTTLS) and a signed, PGP-encrypted message. Commit to a prediction now:\n- Which protection does the **STARTTLS strip** defeat - and which does it leave standing?\n- Which protection does the **key substitution** defeat?\n\nHold your answers. You confirm the first in the very next level.\n\n## Scope\nEverything here happens inside an isolated training network, against systems built for this exercise. These techniques are taught so defenders can recognise and stop them. Using them against systems you don't own is illegal."
+    },
+    {
+      "title": "Strip STARTTLS and Capture Plaintext",
+      "level_type": "TRAINING_LEVEL",
+      "order": 9,
+      "estimated_duration": 15,
+      "minimal_possible_solve_time": null,
+      "answer": null,
+      "answer_variable_name": "strip_flag",
+      "content": "# Phase 2 - Attacker: Strip STARTTLS and Capture Plaintext\n\nMSPC's server delivers mail to Dunder Mifflin every minute, currently protected by STARTTLS. Recall from Level 1 why that protection is fragile: the upgrade is opportunistic and negotiated in cleartext, and if the server never advertises STARTTLS, the sender falls back to plaintext. You're going to make that happen.\n\n## Step 1 - enable the strip\nA tool staged under `/opt/attacker/` reconfigures the relay you sit on to drop the server's STARTTLS offer and refuse the upgrade. Find it and turn it on. (It takes an `on`/`off` argument.)\n\n## Step 2 - capture the next message\nOnce the strip is active, the next scheduled message crosses the wire in cleartext and lands in your capture at `~/loot/captured-mail.eml`. Wait up to 60 seconds, then read what you caught.\n\n## Predict, then look\nMSPC sends two kinds of mail: **routine status messages**, and the **confidential message** Michael signed and PGP-encrypted in Phase 1. You've just stripped transport encryption. Before you open the capture, commit to a prediction:\n- Which of the two will now be readable in your capture?\n- Will any of it still be unreadable - and why?\n\nNow open the capture and check yourself against your prediction.\n\n## The flag\nThe captured plaintext contains a routine status line carrying a token of the form `STRIP-FLAG=<value>`. Find it and submit its value.",
+      "solution": "Locate and enable the staged strip tool, then read the capture:\n\n```bash\nsudo /opt/attacker/starttls-strip.sh on\n# wait up to 60s for the next scheduled send\ncat ~/loot/captured-mail.eml\n```\n\nWith the STARTTLS offer removed, the routine messages are fully readable, and the `STRIP-FLAG=<value>` token is in the plaintext. **But the confidential message still appears as an opaque `-----BEGIN PGP MESSAGE-----` block.** That is the point, and it should match your prediction if you reasoned it through: stripping *transport* encryption does nothing to *message* encryption. PGP protects the body itself, independently of the wire. Transport fell; the message layer held.\n\nThe flag is the value in `STRIP-FLAG=<value>`.",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "Which tool, and how do I turn it on?",
+          "content": "Look under `/opt/attacker/` (try `ls /opt/attacker/`). The strip script takes an argument - run it with `on` under `sudo`. It removes the `250-STARTTLS` capability and rejects the STARTTLS command, forcing plaintext.",
+          "hint_penalty": 10,
+          "order": 0
+        },
+        {
+          "title": "Nothing in my capture yet",
+          "content": "MSPC sends on a timer. Wait up to 60 seconds after enabling the strip, then look again. Watch it arrive live with `tail -f ~/loot/captured-mail.eml`, and press Ctrl+C when a message lands.",
+          "hint_penalty": 10,
+          "order": 1
+        },
+        {
+          "title": "Where exactly is the flag?",
+          "content": "Search the captured plaintext for the token: `grep STRIP-FLAG ~/loot/captured-mail.eml`. Submit only the value after the `=`.",
+          "hint_penalty": 15,
+          "order": 2
+        }
+      ],
+      "incorrect_answer_limit": 5,
+      "attachments": [],
+      "max_score": 100,
+      "variant_answers": true,
+      "reference_solution": [],
+      "mitre_techniques": [
+        {
+          "technique_key": "T1557"
+        },
+        {
+          "technique_key": "T1562.010"
+        },
+        {
+          "technique_key": "T1565.002"
+        },
+        {
+          "technique_key": "T1040"
+        },
+        {
+          "technique_key": "T1114"
+        }
+      ],
+      "expected_commands": [
+        "sudo /opt/attacker/starttls-strip.sh on",
+        "cat ~/loot/captured-mail.eml"
+      ],
+      "commands_required": true
+    },
+    {
+      "title": "Substitute the PGP Key",
+      "level_type": "TRAINING_LEVEL",
+      "order": 10,
+      "estimated_duration": 15,
+      "minimal_possible_solve_time": null,
+      "answer": null,
+      "answer_variable_name": "keyswap_flag",
+      "content": "# Phase 2 - Attacker: Substitute the PGP Key\n\nStripping STARTTLS gave you the routine mail, but the confidential message stayed encrypted - PGP protects the body itself. To defeat that you don't break the crypto. You attack the **trust in the key**.\n\nRecall the weak point from Levels 2 and 3: encryption is only as trustworthy as the public key you use. MSPC fetches Dwight's public key from a key-distribution server before each confidential send, and **that fetch is not authenticated** - nothing proves the key it receives is really Dwight's. So you'll replace it with one of your own.\n\n## Step 1 - forge a key that impersonates Dwight\nIn Level 6 you generated an *honest* key: its identity truly described you. Now do the opposite. A PGP user ID is just a text label - gpg won't stop you putting someone else's identity on a key whose private half belongs to you. Using the same quick-generate approach from Level 6, create a key pair for the identity `Dwight Schrute <dwight@dundermifflin.lab>`, then export **only that new key's** public half to `~/loot/fake-dwight-pubkey.asc`. You now hold the matching private key, so anything encrypted to it is readable by you.\n\n## Step 2 - publish your key on the distribution channel\nFrom your in-path position, replace the public key MSPC will fetch for Dwight. A staged tool under `/opt/attacker/` takes a key file and serves it in place of the genuine one. Find it and hand it your forged key.\n\n## Step 3 - let MSPC encrypt to you\nWait up to 60 seconds for MSPC's next confidential send. It fetches the key for `dwight@dundermifflin.lab`, receives **yours**, and encrypts to it. A validation script detects that the published key no longer matches Dwight's genuine key and writes your flag. In the next level you'll open that message.",
+      "solution": "Forge an impostor key carrying Dwight's identity, export just that key, then publish it on the unauthenticated channel:\n\n```bash\ngpg --quick-generate-key 'Dwight Schrute <dwight@dundermifflin.lab>'\n# note the fingerprint of the key you just made, then export by that fingerprint\ngpg --armor --export <your-new-fingerprint> > ~/loot/fake-dwight-pubkey.asc\nsudo /opt/attacker/swap-key.sh ~/loot/fake-dwight-pubkey.asc\n```\n\nBecause the key fetch is unauthenticated, MSPC cannot tell your key from Dwight's, and it encrypts the next confidential message to yours. The validation script notices the published fingerprint no longer matches the genuine one and writes your flag.",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "How can a key claim to be Dwight?",
+          "content": "A PGP user ID is just a text label. Reuse the quick-generate approach from Level 6 with Dwight's identity: `gpg --quick-generate-key 'Dwight Schrute <dwight@dundermifflin.lab>'`. Its private half belongs to you.",
+          "hint_penalty": 10,
+          "order": 0
+        },
+        {
+          "title": "Export only your forged key",
+          "content": "You now have *two* keys for that address in your keyring - the genuine one you imported in Level 6 and the one you just forged. Exporting by email would dump both. Export by the new key's **fingerprint** (printed when you generated it): `gpg --armor --export <your-new-fingerprint> > ~/loot/fake-dwight-pubkey.asc`.",
+          "hint_penalty": 12,
+          "order": 1
+        },
+        {
+          "title": "How do I publish it?",
+          "content": "Find the swap tool: `ls /opt/attacker/`. Hand it your forged key file: `sudo /opt/attacker/swap-key.sh ~/loot/fake-dwight-pubkey.asc`. It replaces the key served to MSPC for `dwight@dundermifflin.lab`. Then wait up to 60 seconds for the next confidential send.",
+          "hint_penalty": 15,
+          "order": 2
+        }
+      ],
+      "incorrect_answer_limit": 5,
+      "attachments": [],
+      "max_score": 100,
+      "variant_answers": true,
+      "reference_solution": [],
+      "mitre_techniques": [
+        {
+          "technique_key": "T1557"
+        },
+        {
+          "technique_key": "T1587.003"
+        },
+        {
+          "technique_key": "T1565.002"
+        }
+      ],
+      "expected_commands": [
+        "gpg --quick-generate-key",
+        "gpg --armor --export",
+        "sudo /opt/attacker/swap-key.sh"
+      ],
+      "commands_required": true
+    },
+    {
+      "title": "Read the Misdirected Mail",
+      "level_type": "TRAINING_LEVEL",
+      "order": 11,
+      "estimated_duration": 10,
+      "minimal_possible_solve_time": null,
+      "answer": null,
+      "answer_variable_name": "decrypt_flag",
+      "content": "# Phase 2 - Attacker: Read the Misdirected Mail\n\nThe key swap worked. MSPC has now encrypted its confidential message to your forged key instead of Dwight's. Because you hold the matching private key, you can read a message meant for Dwight's eyes only.\n\n## Step 1 - locate the intercepted message\nYour capture tooling saved the confidential message's PGP body to `~/loot/confidential.asc`. Take a look - it's an ordinary `-----BEGIN PGP MESSAGE-----` block, identical in form to the one that defeated you back in Level 9. The only thing that changed is who holds the matching private key.\n\n## Step 2 - decrypt it\nDecrypt the intercepted message with gpg (you saw the option in *Meet gpg*). The plaintext contains a confidential value - that's your flag.\n\n## Step 3 - read what gpg tells you, and reflect\nLook at gpg's whole output, not just the message body:\n\n1. **Why did this one open?** Back in Level 9 you captured a PGP message and it stayed unreadable; this one decrypted. What actually changed - did PGP break, or did something else? *(Answer for yourself first: the crypto is fine. What broke is the trust in which key was Dwight's - MSPC encrypted this one to your key.)*\n2. **What you still can't do.** gpg also reports a **signature** - the message was signed by Michael. In the real world you'd be a separate party holding neither Michael's nor Dwight's private key: you could read this stolen message, but you could **not** forge a reply that Dwight would verify as Michael's, because that needs Michael's private key. Reading a message and impersonating its author are different powers. *(This single-workstation lab shares one keyring across all roles, so Michael's key happens to be present - reason about the real-world separation, not the lab's convenience.)*\n\n## Submit the flag\nSubmit the secret value revealed inside the decrypted message.",
+      "solution": "Decrypt the intercepted message with the forged private key you generated in the previous level:\n\n```bash\ngpg --decrypt ~/loot/confidential.asc\n```\n\nBecause MSPC encrypted to your substituted key, your private key recovers the plaintext (and gpg reports a good signature from Michael). The end-to-end protection is now fully defeated - not by breaking PGP itself, but by breaking the trust in which public key belongs to Dwight. The confidential value printed in the message body is the flag.",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "Where is the message?",
+          "content": "The intercepted PGP body was saved to `~/loot/confidential.asc`. If it isn't there yet, wait for MSPC's next confidential send after the key swap - up to 60 seconds.",
+          "hint_penalty": 8,
+          "order": 0
+        },
+        {
+          "title": "Which key decrypts it?",
+          "content": "You don't need Dwight's real key. MSPC encrypted to the key you forged in Level 10, and its private half is already in your keyring. Just run: `gpg --decrypt ~/loot/confidential.asc`",
+          "hint_penalty": 12,
+          "order": 1
+        }
+      ],
+      "incorrect_answer_limit": 100,
+      "attachments": [],
+      "max_score": 100,
+      "variant_answers": true,
+      "reference_solution": [],
+      "mitre_techniques": [
+        {
+          "technique_key": "T1114"
+        }
+      ],
+      "expected_commands": [
+        "gpg --decrypt ~/loot/confidential.asc"
+      ],
+      "commands_required": true
+    },
+    {
+      "title": "Back to the Defence",
+      "level_type": "INFO_LEVEL",
+      "order": 12,
+      "estimated_duration": 0,
+      "minimal_possible_solve_time": null,
+      "content": "# Phase 3 - Analyst: Back to the Defence\n\nTake the analyst hat back on. As the attacker you proved two uncomfortable things: transport encryption can be silently stripped, and even end-to-end encryption falls if the wrong key is trusted. Now catch what happened, and make sure it fails *loudly* next time.\n\n## What you know\nTwo independent weaknesses were exploited:\n- The transport upgrade was **optional**, so it could be removed without anyone noticing.\n- The key-distribution channel was **unauthenticated**, so a substituted key was accepted as genuine.\n\n## What you have to work with\nYou are not starting blind. In Phase 1 you recorded something specific and trustworthy about Dwight's key - think about what that was, and what it lets you check now. And for the transport layer, ask yourself: what would have to be true for MSPC's server to **refuse** a plaintext fall-back instead of silently accepting it?\n\n## The principle to keep in mind\nNone of the defences you're about to apply makes an attack impossible. What they do is turn a **silent** attack into a **loud** one - a downgrade becomes a failed delivery, a swapped key becomes a visible mismatch. Defence in depth means hardening every layer, because an attacker only needs the one you forgot.\n\nFirst detect the key substitution you carried out; then lock down both layers."
+    },
+    {
+      "title": "Detect the Key Substitution",
+      "level_type": "TRAINING_LEVEL",
+      "order": 13,
+      "estimated_duration": 12,
+      "minimal_possible_solve_time": null,
+      "answer": null,
+      "answer_variable_name": "keytrust_flag",
+      "content": "# Phase 3 - Analyst: Detect the Key Substitution\n\nStep into MSPC's incident response. In Level 7 you recorded Dwight's genuine fingerprint out-of-band - the value you trust. Now something's wrong: confidential mail may have been readable by an attacker. Determine whether the public key currently handed out for Dwight is still his, and produce the evidence.\n\n## Your task\nThe key MSPC fetches for Dwight is published at `http://keys.dundermifflin.lab/dwight.asc`. Retrieve it, then display its fingerprint **without importing it** into your keyring - you don't want to pollute your trusted keyring with a possibly-hostile key while investigating. gpg has an option to show a key file's details, including its fingerprint, without importing it (see *Meet gpg* / `gpg --help`).\n\n## Do the comparison, then confirm it\nFetch the published key, render its fingerprint, and hold it against the genuine value you recorded in Level 7 - decide for yourself whether they match. A legitimate key matches to the last character; if even one differs, the key on the channel is not Dwight's, and every message encrypted to it has been readable by the attacker.\n\nThen run the defender check, which performs that same comparison and, **if the published key is not Dwight's**, writes your flag:\n```\n/opt/defender/check-keytrust.sh\n```\nSubmit the flag it writes.\n\n## After you've found it - the wider lesson\nYou just did by hand what a defender does to detect key substitution: compare a freshly fetched key against a previously verified, trusted fingerprint. This is PGP's **decentralised** trust model - there's no authority; *you* verified Dwight's fingerprint out-of-band and hold it as ground truth.\n\nEnterprises usually solve the same \"is this key really theirs?\" problem with **S/MIME**. Instead of every person checking every fingerprint by hand, a **Certificate Authority** that everyone already trusts issues each user a certificate binding their identity to their key, and mail clients accept it automatically because it chains to a trusted root - **centralised** trust, the same model your transport-layer TLS certificate used in Level 5. Each approach just moves the trust somewhere: PGP puts it on individuals doing out-of-band checks; S/MIME puts it on CAs. And each fails differently - a substituted PGP key is caught only if someone actually compares fingerprints, while a fraudulent S/MIME certificate slips through only if the CA system is subverted (a mis-issued or compromised CA can vouch for an impostor, as real CA breaches have shown).",
+      "solution": "Fetch the published key and print its fingerprint without importing it:\n\n```bash\ncurl -s http://keys.dundermifflin.lab/dwight.asc -o /tmp/published-dwight.asc\ngpg --show-keys --with-fingerprint /tmp/published-dwight.asc\n```\n\nThe fingerprint shown differs from the genuine one you recorded in Level 7 - so the key on the channel is the impostor key, not Dwight's, and every confidential message was readable by the attacker. Running `/opt/defender/check-keytrust.sh` re-runs this comparison and, on a mismatch, writes your flag. Comparing a freshly fetched key against a trusted, previously recorded fingerprint is exactly how a defender catches this attack.",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "Fetch the published key safely",
+          "content": "Download it to a scratch file so you can inspect it without importing: `curl -s http://keys.dundermifflin.lab/dwight.asc -o /tmp/published-dwight.asc`.",
+          "hint_penalty": 8,
+          "order": 0
+        },
+        {
+          "title": "Show a key file's fingerprint without importing",
+          "content": "Importing a hostile key into your trusted keyring is bad investigative hygiene. gpg can show a key file's fingerprint without importing - the option that *shows keys* from a file, paired with `--with-fingerprint`.",
+          "hint_penalty": 12,
+          "order": 1
+        },
+        {
+          "title": "Confirm the swap and get your flag",
+          "content": "First see it yourself: `gpg --show-keys --with-fingerprint /tmp/published-dwight.asc`, and compare the `pub`-line fingerprint against your Level-7 value. Then run `/opt/defender/check-keytrust.sh` - it re-runs the comparison and, on a mismatch, writes your flag. Submit that.",
+          "hint_penalty": 15,
+          "order": 2
+        }
+      ],
+      "incorrect_answer_limit": 3,
+      "attachments": [],
+      "max_score": 100,
+      "variant_answers": true,
+      "reference_solution": [],
+      "mitre_techniques": [],
+      "expected_commands": [
+        "curl -s http://keys.dundermifflin.lab/dwight.asc",
+        "gpg --show-keys --with-fingerprint",
+        "/opt/defender/check-keytrust.sh"
+      ],
+      "commands_required": true
+    },
+    {
+      "title": "Harden Both Layers",
+      "level_type": "TRAINING_LEVEL",
+      "order": 14,
+      "estimated_duration": 20,
+      "minimal_possible_solve_time": null,
+      "answer": null,
+      "answer_variable_name": "hardening_flag",
+      "content": "# Phase 3 - Analyst: Harden Both Layers\n\nYou found the attack. Now make both layers resist it - and prove it by re-running each attack against your own fix.\n\n## Meet MTA-STS\nSTARTTLS stripping worked because the upgrade was *optional*: the sender fell back to plaintext when no offer appeared. **MTA-STS** (SMTP MTA Strict Transport Security) lets the receiving domain publish a policy that says *\"senders must use TLS to reach me; never fall back to plaintext.\"* It has three parts:\n- A **DNS TXT record** at `_mta-sts.<domain>` signalling that a policy exists (and flagging when it changes).\n- A **policy file served over HTTPS** at `https://mta-sts.<domain>/.well-known/mta-sts.txt`, stating the mode (`testing` / `enforce`) and which MX hosts are valid.\n- A **sending server** that fetches, caches, and obeys that policy.\n\nThe crucial detail: the policy is fetched over **HTTPS**, authenticated by a CA-issued certificate. An in-path attacker who can strip a plaintext STARTTLS offer *cannot* forge that HTTPS-served policy - they hold no trusted certificate for `mta-sts.<domain>`. So once a sender has the enforce-mode policy, a stripped, plaintext connection is **refused** rather than used. *(There's a catch worth remembering - you'll reason about it at the end.)*\n\n## Part A - enforce transport encryption\nDeploy the MTA-STS policy for `dundermifflin.lab`. A staged defender tool publishes the TXT record, the enforce-mode HTTPS policy, and the resolver on MSPC's side:\n```\nsudo /opt/defender/deploy-mta-sts.sh\n```\nBefore you re-test, **see what you actually published** - don't take the script's word for it. Inspect the DNS record and the policy file yourself (you have `dig` and `curl`), and confirm the policy mode is `enforce`.\n\nThen re-run your strip attack and watch it fail:\n```\nsudo /opt/attacker/starttls-strip.sh on\n/opt/defender/check-delivery.sh\n```\nWith MTA-STS enforced, MSPC refuses to deliver over a stripped, plaintext connection - delivery is **deferred, not leaked**. The downgrade is no longer silent.\n\n## Part B - defeat key substitution\nRestore Dwight's genuine key on the channel and **pin its fingerprint**, so MSPC verifies a key before trusting it:\n```\nsudo /opt/defender/restore-and-pin-key.sh\n```\nNow re-run the key swap:\n```\nsudo /opt/attacker/swap-key.sh ~/loot/fake-dwight-pubkey.asc\n/opt/defender/check-keytrust.sh\n```\nMSPC compares the published key's fingerprint against the pinned value, sees the mismatch, and **rejects** the impostor. The swap no longer works.\n\n## Confirm and submit\nOnce both layers are hardened and both re-run attacks have failed, a validation script writes your flag:\n```\ncat ~/hardening_flag.txt\n```\n\n## Before you finish - what did you *not* fix?\nNeither fix makes an attack impossible; each turns a *silent* compromise into a *loud* failure. Reason about what an attacker still sitting in your in-path position can do:\n- MTA-STS is fetched and cached the **first time** a sender contacts the domain. What could an attacker do to a sender that has *never yet* fetched the policy? *(This is MTA-STS's trust-on-first-use weakness. **DANE**, which anchors TLS keys in DNSSEC, is the alternative that closes it.)*\n- With enforce-mode TLS **and** a pinned key both in place, the attacker can no longer *read* the mail - but they still sit in the path. What can they still **deny**, even without reading anything? *(Hint: what happens if they simply refuse every connection?)*\n\nDefence in depth raises the *cost* and the *visibility* of an attack. It does not remove the attacker.",
+      "solution": "Deploy MTA-STS, inspect what you published, then re-test the strip:\n\n```bash\nsudo /opt/defender/deploy-mta-sts.sh\ndig +short TXT _mta-sts.dundermifflin.lab\ncurl -s https://mta-sts.dundermifflin.lab/.well-known/mta-sts.txt\nsudo /opt/attacker/starttls-strip.sh on\n/opt/defender/check-delivery.sh\n```\n\nDelivery is deferred rather than downgraded to plaintext. Then restore and pin Dwight's genuine key and re-test the swap:\n\n```bash\nsudo /opt/defender/restore-and-pin-key.sh\nsudo /opt/attacker/swap-key.sh ~/loot/fake-dwight-pubkey.asc\n/opt/defender/check-keytrust.sh\n```\n\nThe substituted key is rejected because its fingerprint does not match the pinned value. Neither fix makes an attack impossible, but each turns a silent compromise into a visible failure. The validation script confirms both and writes `~/hardening_flag.txt`.",
+      "solution_penalized": true,
+      "hints": [
+        {
+          "title": "Deploy and verify the MTA-STS policy",
+          "content": "Publish it: `sudo /opt/defender/deploy-mta-sts.sh`. Then check what you published yourself: `dig +short TXT _mta-sts.dundermifflin.lab` and `curl -s https://mta-sts.dundermifflin.lab/.well-known/mta-sts.txt`. Confirm the policy says `mode: enforce`.",
+          "hint_penalty": 10,
+          "order": 0
+        },
+        {
+          "title": "Re-test the strip",
+          "content": "Turn the strip back on (`sudo /opt/attacker/starttls-strip.sh on`) and run `/opt/defender/check-delivery.sh`. With enforce mode active, delivery should be **deferred** rather than delivered in plaintext.",
+          "hint_penalty": 10,
+          "order": 1
+        },
+        {
+          "title": "Pin the key and re-test the swap",
+          "content": "Restore and pin the genuine key: `sudo /opt/defender/restore-and-pin-key.sh`. Re-run the swap (`sudo /opt/attacker/swap-key.sh ~/loot/fake-dwight-pubkey.asc`), then `/opt/defender/check-keytrust.sh` - the impostor key is now rejected. Once both checks pass, your flag is written to `~/hardening_flag.txt`.",
+          "hint_penalty": 12,
+          "order": 2
+        }
+      ],
+      "incorrect_answer_limit": 5,
+      "attachments": [],
+      "max_score": 100,
+      "variant_answers": true,
+      "reference_solution": [],
+      "mitre_techniques": [],
+      "expected_commands": [
+        "sudo /opt/defender/deploy-mta-sts.sh",
+        "sudo /opt/defender/restore-and-pin-key.sh",
+        "cat ~/hardening_flag.txt"
+      ],
+      "commands_required": true
+    },
+    {
+      "title": "Two-Layer Defense Review",
+      "level_type": "ASSESSMENT_LEVEL",
+      "order": 15,
+      "estimated_duration": 20,
+      "minimal_possible_solve_time": null,
+      "questions": [
+        {
+          "question_type": "MCQ",
+          "text": "Which layer of email protection encrypts the message content end to end, so that even the mail servers in between see only ciphertext?",
+          "points": 10,
+          "penalty": 3,
+          "order": 0,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "Transport encryption (STARTTLS)",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "End-to-end message encryption (PGP)",
+              "correct": true,
+              "order": 1
+            },
+            {
+              "text": "SPF and DKIM DNS records",
+              "correct": false,
+              "order": 2
+            },
+            {
+              "text": "IMAP over the submission port",
+              "correct": false,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "Why did the PGP-encrypted message stay unreadable even after you stripped STARTTLS and captured the plaintext SMTP session?",
+          "points": 10,
+          "penalty": 3,
+          "order": 1,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "Because STARTTLS silently re-encrypted the body",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "Because the receiving server refused to accept it",
+              "correct": false,
+              "order": 1
+            },
+            {
+              "text": "Because the attacker was not fully in the path",
+              "correct": false,
+              "order": 2
+            },
+            {
+              "text": "Because PGP encrypts the message content itself, independently of the transport",
+              "correct": true,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "What makes the STARTTLS upgrade vulnerable to a stripping (downgrade) attack?",
+          "points": 10,
+          "penalty": 3,
+          "order": 2,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "TLS 1.3 is inherently insecure",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "The server always uses a self signed certificate",
+              "correct": false,
+              "order": 1
+            },
+            {
+              "text": "The capability negotiation happens in plaintext before TLS starts",
+              "correct": true,
+              "order": 2
+            },
+            {
+              "text": "The client encrypts the EHLO command",
+              "correct": false,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "What is the primary indicator that a published PGP key has been substituted by an attacker?",
+          "points": 10,
+          "penalty": 3,
+          "order": 3,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "It uses a 2048-bit RSA key",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "Its fingerprint differs from the genuine, previously verified fingerprint",
+              "correct": true,
+              "order": 1
+            },
+            {
+              "text": "It carries an expiry date",
+              "correct": false,
+              "order": 2
+            },
+            {
+              "text": "It is ASCII-armored",
+              "correct": false,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "What does MTA-STS allow a receiving mail domain to do?",
+          "points": 10,
+          "penalty": 3,
+          "order": 4,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "Encrypt message bodies end to end",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "Sign outgoing messages to prove the sender's identity",
+              "correct": false,
+              "order": 1
+            },
+            {
+              "text": "Publish a policy that requires senders to use TLS and refuse plaintext fallback",
+              "correct": true,
+              "order": 2
+            },
+            {
+              "text": "Block all mail from unknown domains",
+              "correct": false,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "With MTA-STS in enforce mode, what happens when an attacker strips STARTTLS from the connection?",
+          "points": 10,
+          "penalty": 3,
+          "order": 5,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "The receiving server permanently disables TLS",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "The message is automatically PGP-encrypted",
+              "correct": false,
+              "order": 1
+            },
+            {
+              "text": "The message is delivered in plaintext exactly as before",
+              "correct": false,
+              "order": 2
+            },
+            {
+              "text": "Delivery is deferred or fails instead of falling back to plaintext",
+              "correct": true,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "What is the only reliable way to confirm that a PGP public key truly belongs to its claimed owner?",
+          "points": 10,
+          "penalty": 3,
+          "order": 6,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "Check that the email address in the user ID looks correct",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "Make sure the key was downloaded over HTTP",
+              "correct": false,
+              "order": 1
+            },
+            {
+              "text": "Verify its fingerprint through a trusted out-of-band channel",
+              "correct": true,
+              "order": 2
+            },
+            {
+              "text": "Confirm that the key is ASCII-armored",
+              "correct": false,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "Which ATT&CK technique describes forcing a connection onto a weaker or deprecated protocol, such as removing STARTTLS to drop back to plaintext?",
+          "points": 10,
+          "penalty": 3,
+          "order": 7,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "T1110 Brute Force",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "T1083 File and Directory Discovery",
+              "correct": false,
+              "order": 1
+            },
+            {
+              "text": "T1046 Network Service Discovery",
+              "correct": false,
+              "order": 2
+            },
+            {
+              "text": "T1562.010 Downgrade Attack",
+              "correct": true,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "You capture an outbound SMTP session: the server's EHLO reply has no 250-STARTTLS line and the body is readable, but one attachment is a -----BEGIN PGP MESSAGE----- block you can't read. What happened, and what still protects it?",
+          "points": 15,
+          "penalty": 3,
+          "order": 8,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "The message was never encrypted; the PGP block is just a digital signature",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "STARTTLS was stripped (a transport downgrade); the attachment stays protected because it is PGP-encrypted end to end",
+              "correct": true,
+              "order": 1
+            },
+            {
+              "text": "The receiving server permanently disabled TLS, so nothing protects the attachment",
+              "correct": false,
+              "order": 2
+            },
+            {
+              "text": "PGP encryption failed, which is why the rest of the body is exposed",
+              "correct": false,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "MSPC now enforces MTA-STS and pins Dwight's fingerprint. An attacker still holds an in-path position. Which outcome is still possible?",
+          "points": 15,
+          "penalty": 3,
+          "order": 9,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "They can substitute Dwight's key without detection",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "They can silently downgrade the connection to plaintext",
+              "correct": false,
+              "order": 1
+            },
+            {
+              "text": "They can block or delay delivery (denial of service), even though they can no longer read the mail",
+              "correct": true,
+              "order": 2
+            },
+            {
+              "text": "They can read the confidential message body",
+              "correct": false,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "The key-substitution attack let the attacker decrypt and read Michael's confidential message. Could that same attacker forge a reply that Dwight would verify as genuinely from Michael?",
+          "points": 10,
+          "penalty": 3,
+          "order": 10,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "No - because PGP does not support signatures at all",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "No - signing as Michael requires Michael's private key, which the attacker does not have",
+              "correct": true,
+              "order": 1
+            },
+            {
+              "text": "Yes - the substituted key can produce Michael's signature",
+              "correct": false,
+              "order": 2
+            },
+            {
+              "text": "Yes - being able to read the message also reveals Michael's signing key",
+              "correct": false,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "MCQ",
+          "text": "You verified Dwight's key by comparing its fingerprint out-of-band. An enterprise using S/MIME establishes the same trust differently. What is the key difference?",
+          "points": 10,
+          "penalty": 3,
+          "order": 11,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "S/MIME requires no trust decision at all",
+              "correct": false,
+              "order": 0
+            },
+            {
+              "text": "S/MIME relies on a Certificate Authority to vouch for the key centrally, rather than each user verifying fingerprints themselves",
+              "correct": true,
+              "order": 1
+            },
+            {
+              "text": "S/MIME encrypts only the transport layer, not the message body",
+              "correct": false,
+              "order": 2
+            },
+            {
+              "text": "S/MIME does not use public-key cryptography",
+              "correct": false,
+              "order": 3
+            }
+          ]
+        },
+        {
+          "question_type": "EMI",
+          "text": "Match each attacker action in this scenario to its ATT&CK technique.",
+          "points": 15,
+          "penalty": 0,
+          "order": 12,
+          "answer_required": true,
+          "extended_matching_options": [
+            {
+              "text": "T1562.010 Downgrade Attack",
+              "order": 0
+            },
+            {
+              "text": "T1114 Email Collection",
+              "order": 1
+            },
+            {
+              "text": "T1557 Adversary-in-the-Middle",
+              "order": 2
+            },
+            {
+              "text": "T1587.003 Develop Capabilities: Digital Certificates",
+              "order": 3
+            }
+          ],
+          "extended_matching_statements": [
+            {
+              "text": "Positioning in the path of the mail flow",
+              "order": 0,
+              "correct_option_order": 2
+            },
+            {
+              "text": "Removing the server's STARTTLS offer to force plaintext",
+              "order": 1,
+              "correct_option_order": 0
+            },
+            {
+              "text": "Forging a PGP key pair that impersonates Dwight",
+              "order": 2,
+              "correct_option_order": 3
+            },
+            {
+              "text": "Reading the contents of the intercepted message",
+              "order": 3,
+              "correct_option_order": 1
+            }
+          ]
+        },
+        {
+          "question_type": "EMI",
+          "text": "Match each defense to the protection it provides.",
+          "points": 15,
+          "penalty": 0,
+          "order": 13,
+          "answer_required": true,
+          "extended_matching_options": [
+            {
+              "text": "Rejects a public key whose fingerprint does not match the trusted value",
+              "order": 0
+            },
+            {
+              "text": "Establishes that a public key genuinely belongs to its owner",
+              "order": 1
+            },
+            {
+              "text": "Forces senders to use TLS and refuse plaintext fallback",
+              "order": 2
+            }
+          ],
+          "extended_matching_statements": [
+            {
+              "text": "MTA-STS in enforce mode",
+              "order": 0,
+              "correct_option_order": 2
+            },
+            {
+              "text": "Pinned fingerprint verification",
+              "order": 1,
+              "correct_option_order": 0
+            },
+            {
+              "text": "Out-of-band fingerprint check",
+              "order": 2,
+              "correct_option_order": 1
+            }
+          ]
+        },
+        {
+          "question_type": "EMI",
+          "text": "Match each property to the layer that provides it.",
+          "points": 15,
+          "penalty": 0,
+          "order": 14,
+          "answer_required": true,
+          "extended_matching_options": [
+            {
+              "text": "End-to-end message encryption (PGP)",
+              "order": 0
+            },
+            {
+              "text": "Neither, it stays exposed",
+              "order": 1
+            },
+            {
+              "text": "Transport encryption (STARTTLS)",
+              "order": 2
+            }
+          ],
+          "extended_matching_statements": [
+            {
+              "text": "Protects the message only on the hop between two servers",
+              "order": 0,
+              "correct_option_order": 2
+            },
+            {
+              "text": "Protects the message body even from the mail servers themselves",
+              "order": 1,
+              "correct_option_order": 0
+            },
+            {
+              "text": "Message metadata such as sender, recipient, and subject",
+              "order": 2,
+              "correct_option_order": 1
+            }
+          ]
+        },
+        {
+          "question_type": "EMI",
+          "text": "Match each protection goal to the operation that provides it.",
+          "points": 15,
+          "penalty": 0,
+          "order": 15,
+          "answer_required": true,
+          "extended_matching_options": [
+            {
+              "text": "Sign with the sender's private key",
+              "order": 0
+            },
+            {
+              "text": "Encrypt with the recipient's public key",
+              "order": 1
+            }
+          ],
+          "extended_matching_statements": [
+            {
+              "text": "Ensures only the intended recipient can read the message",
+              "order": 0,
+              "correct_option_order": 1
+            },
+            {
+              "text": "Lets the recipient confirm who sent it and that it wasn't altered",
+              "order": 1,
+              "correct_option_order": 0
+            }
+          ]
+        },
+        {
+          "question_type": "FFQ",
+          "text": "What is the name of the SMTP command an attacker removes from the server's advertised capabilities to carry out a STARTTLS stripping downgrade?",
+          "points": 10,
+          "penalty": 0,
+          "order": 16,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "STARTTLS",
+              "correct": true,
+              "order": 0
+            },
+            {
+              "text": "starttls",
+              "correct": true,
+              "order": 1
+            }
+          ]
+        },
+        {
+          "question_type": "FFQ",
+          "text": "What value derived from a public key do you compare against a trusted record to detect that the key has been substituted? (one word)",
+          "points": 10,
+          "penalty": 0,
+          "order": 17,
+          "answer_required": true,
+          "choices": [
+            {
+              "text": "fingerprint",
+              "correct": true,
+              "order": 0
+            },
+            {
+              "text": "FINGERPRINT",
+              "correct": true,
+              "order": 1
+            },
+            {
+              "text": "Fingerprint",
+              "correct": true,
+              "order": 2
+            }
+          ]
+        }
+      ],
+      "instructions": "Based on everything you did across all three phases, as both analyst and attacker, answer the questions below. Multiple-choice questions carry a penalty for wrong answers; the matching and free-form questions do not.",
+      "assessment_type": "TEST"
+    }
+  ],
+  "estimated_duration": 138,
+  "variant_sandboxes": false
+}
