@@ -26,74 +26,36 @@ hosts:
     flavor: csirtmu.tiny1x2
 
 routers:
-  - name: router-mspc
-    base_box:
-      image: debian-11-man
-      man_user: debian
-    flavor: csirtmu.tiny1x2
-
-  - name: router-dm
+  - name: router
     base_box:
       image: debian-11-man
       man_user: debian
     flavor: csirtmu.tiny1x2
 
 networks:
-  # MSPC's own segment. trainee-pc's real job is being MSPC's default gateway onto
-  # server-net (below) — router-mspc is only the mandatory KYPO router for this
-  # network and plays no part in the attack path.
-  - name: mspc-net
-    cidr: 192.168.10.0/24
-
-  # Dunder Mifflin's segment: the real mail server, keyserver, MTA-STS site, and DNS.
-  # trainee-pc's server-net leg is how it forwards intercepted traffic on for real
-  # delivery.
-  - name: server-net
-    cidr: 192.168.20.0/24
+  - name: mailnet
+    cidr: 192.168.30.0/24
 
 net_mappings:
+  - host: trainee-pc
+    network: mailnet
+    ip: 192.168.30.5
+
   - host: mail-mspc
-    network: mspc-net
-    ip: 192.168.10.10
-
-  # trainee-pc is dual-homed: this is the leg MSPC's default route points at.
-  - host: trainee-pc
-    network: mspc-net
-    ip: 192.168.10.5
-
-  # ...and this is the leg it uses to reach the real Dunder Mifflin services, so
-  # everything it intercepts on the mspc-net leg can genuinely be forwarded here.
-  - host: trainee-pc
-    network: server-net
-    ip: 192.168.20.5
+    network: mailnet
+    ip: 192.168.30.10
 
   - host: mail-dm
-    network: server-net
-    ip: 192.168.20.20
+    network: mailnet
+    ip: 192.168.30.20
 
   - host: dns-server
-    network: server-net
-    ip: 192.168.20.53
+    network: mailnet
+    ip: 192.168.30.53
 
 router_mappings:
-  - router: router-mspc
-    network: mspc-net
-    ip: 192.168.10.1
+  - router: router
+    network: mailnet
+    ip: 192.168.30.1
 
-  - router: router-dm
-    network: server-net
-    ip: 192.168.20.1
-
-groups:
-  - name: trainee-pc-group
-    nodes:
-      - trainee-pc
-
-  - name: mail-group
-    nodes:
-      - mail-mspc
-      - mail-dm
-
-  - name: dns-group
-    nodes:
-      - dns-server
+groups: []
